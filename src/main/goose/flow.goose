@@ -113,6 +113,7 @@ fn matching_values(a: const u64[:], b: const u64[:]) -> bool {
 
 // -2 means this operation does not need dynamic resolution. -1 means the
 // target has no emitted body, or the function must be retried with a new body.
+// -3 means a userop was replaced by an empty body.
 fn dynamic_body(mem: Memory&, words: const i32[:], op: Op, pc: i32,
         callee: CallTarget, model: i32, budget: WalkBudget&) -> i32 {
     if op.dynamic < 0 { return -2; }
@@ -395,7 +396,7 @@ fn walk(words: const i32[:], code: Instruction[:], ops: Op[:], entry: i32, sp: i
                 } else if op.code == 9 && op.dynamic >= 0 {
                     let body = dynamic_body(mem, words, op, pc, CallTarget { .. }, 0, budget);
                     if body >= 0 { at = ins.first + body; }
-                    else { write(mem, op.dest, Value { .. }); }
+                    else if body != -3 { write(mem, op.dest, Value { .. }); }
                 } else if op.guard_count != 0 {
                     var arguments = Reader { words, op.data };
                     var ready = true;

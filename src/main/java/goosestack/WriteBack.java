@@ -88,16 +88,35 @@ final class WriteBack {
                     }
                     int pc = data.getInt(), ordinal = data.getInt(), kind = data.getInt();
                     int model = data.getInt(), countValues = data.getInt();
-                    if (pc < 0 || pc >= code.size() || ordinal < 0 || kind < 0 || kind > 1 ||
-                        model < 1 || model > 4096 || countValues != 1 || data.remaining() < countValues * 8) {
+                    if (pc < 0 || pc >= code.size() || ordinal < 0 || kind < 0 || kind > 2 ||
+                        (kind == 2 ? model != 0 : model < 1 || model > 4096 || countValues != 1) ||
+                        countValues < 1 || countValues > 8 || data.remaining() < countValues * 8) {
                         throw new IOException("Invalid runtime injection request");
                     }
                     Instruction instruction = code.get(pc);
                     PcodeOp[] pcode = instruction.getPcode(true);
-                    if (ordinal >= pcode.length || pcode[ordinal].getOpcode() != PcodeOp.CALLIND ||
-                        !probes.add(new DynamicProbe(instruction.getMinAddress(), ordinal, kind,
-                            model, List.of(data.getLong())))) {
+                    if (ordinal >= pcode.length || pcode[ordinal].getOpcode() !=
+                            (kind == 2 ? PcodeOp.CALLOTHER : PcodeOp.CALLIND) ||
+                        (kind == 2 && countValues != pcode[ordinal].getNumInputs() - 1)) {
                         throw new IOException("Invalid runtime injection site");
+                    }
+                    var values = new ArrayList<Long>(countValues);
+                    boolean changed = false;
+                    for (int arg = 0; arg < countValues; arg++) {
+                        long value = data.getLong();
+                        if (kind == 2) {
+                            var node = pcode[ordinal].getInput(arg + 1);
+                            changed |= !node.isConstant();
+                            if (node.isConstant() && node.getOffset() != value) {
+                                throw new IOException("Changed literal compiler input");
+                            }
+                        }
+                        values.add(value);
+                    }
+                    if ((kind == 2 && !changed) ||
+                        !probes.add(new DynamicProbe(instruction.getMinAddress(), ordinal, kind, model,
+                            List.copyOf(values)))) {
+                        throw new IOException("Unexpected runtime injection request");
                     }
                 }
                 decoded[id] = new Result(List.of(), List.of(), new int[0], status, List.of(), List.copyOf(probes));

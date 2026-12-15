@@ -239,13 +239,7 @@ final class Injection {
                     if (!alternatives.isEmpty()) {
                         expansion.computed.put(op, List.copyOf(alternatives));
                     }
-                    if (!exits.isEmpty()) {
-                        var constant = program.getAddressFactory().getConstantSpace();
-                        for (int exit : exits) {
-                            var end = new Varnode(constant.getAddress(output.size() - exit), 8);
-                            output.set(exit, new PcodeOp(op.getSeqnum(), PcodeOp.BRANCH, new Varnode[]{end}, null));
-                        }
-                    }
+                    finishAlternatives(op, expansion, exits);
                 }
                 case PcodeOp.CALLOTHER -> {
                     InjectPayload payload = userPayload(op);
@@ -254,6 +248,11 @@ final class Injection {
                         continue;
                     }
                     boolean segment = payload instanceof InjectPayloadSegment;
+                    if (!segment && payload.getClass() != InjectPayloadCallother.class &&
+                        Arrays.stream(op.getInputs(), 1, op.getNumInputs()).anyMatch(node -> !node.isConstant())) {
+                        emitRuntimeUserop(ins, op, payload, chunk, index, expansion, depth);
+                        continue;
+                    }
                     List<Varnode> arguments = new ArrayList<>(op.getNumInputs() - 1);
                     List<Varnode> dynamic = new ArrayList<>();
                     List<PcodeOp> copies = new ArrayList<>();
@@ -263,8 +262,7 @@ final class Injection {
                             arguments.add(value);
                         }
                         else {
-                            if ((!segment && payload.getClass() != InjectPayloadCallother.class) ||
-                                value.getSize() < 1 || value.getSize() > 255 || expansion.scratchAt >= 0x400000) {
+                            if (value.getSize() < 1 || value.getSize() > 255 || expansion.scratchAt >= 0x400000) {
                                 throw new Snapshot.Unsupported("dynamic compiler userop");
                             }
                             Varnode temporary = new Varnode(scratch.getAddress(expansion.scratchAt), value.getSize());
@@ -333,6 +331,55 @@ final class Injection {
             }
         }
         return positions;
+    }
+
+    private void emitRuntimeUserop(Instruction ins, PcodeOp original, InjectPayload payload,
+            PcodeOp[] chunk, int index, Expansion expansion, int depth) {
+        if (depth != 0) {
+            throw new Snapshot.Unsupported("nested runtime compiler userop");
+        }
+        var arguments = List.copyOf(Arrays.asList(original.getInputs()).subList(1, original.getNumInputs()));
+        if (arguments.size() > 8 || arguments.stream().anyMatch(node -> node.getSize() < 1 || node.getSize() > 255)) {
+            throw new Snapshot.Unsupported("runtime userop argument limit");
+        }
+        var constant = program.getAddressFactory().getConstantSpace();
+        List<DynamicChoice> choices = new ArrayList<>();
+        List<Integer> exits = new ArrayList<>();
+        expansion.output.add(original);
+        for (var probe : expansion.learned) {
+            if (probe.ordinal() != index || probe.kind() != 2) {
+                continue;
+            }
+            List<Varnode> values = new ArrayList<>(arguments.size());
+            for (int i = 0; i < arguments.size(); i++) {
+                Varnode argument = arguments.get(i);
+                values.add(argument.isConstant() ? argument
+                    : new Varnode(constant.getAddress(probe.values().get(i)), argument.getSize()));
+            }
+            PcodeOp[] body = materialize(payload, ins, null, original, values);
+            int target = -1; // An unavailable body clears the output in Stock.
+            if (body != null) {
+                target = -3; // A present, empty body replaces the operation without changes.
+                if (body.length != 0) {
+                    checkSuffix(chunk, index, "conditional suffix after runtime compiler userop");
+                    target = appendAlternative(ins, original, body, expansion, exits, depth);
+                }
+            }
+            choices.add(new DynamicChoice(2, 0, target, probe.values()));
+        }
+        expansion.dynamic.put(original, new DynamicSite(index, List.of(), arguments, List.copyOf(choices)));
+        finishAlternatives(original, expansion, exits);
+    }
+
+    private void finishAlternatives(PcodeOp original, Expansion expansion, List<Integer> exits) {
+        if (!exits.isEmpty()) {
+            var constant = program.getAddressFactory().getConstantSpace();
+            for (int exit : exits) {
+                var end = new Varnode(constant.getAddress(expansion.output.size() - exit), 8);
+                expansion.output.set(exit,
+                    new PcodeOp(original.getSeqnum(), PcodeOp.BRANCH, new Varnode[]{end}, null));
+            }
+        }
     }
 
     private int appendAlternative(Instruction ins, PcodeOp original, PcodeOp[] body,

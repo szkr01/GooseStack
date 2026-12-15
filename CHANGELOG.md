@@ -5,6 +5,7 @@
 ### Added
 
 - Resolve target-address-dependent return injections using the indirect destinations reached by the native trace.
+- Materialize processor-generated userops when their register or memory inputs become concrete during analysis.
 
 ## [0.1.0-beta.3] - 2026-12-15
 

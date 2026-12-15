@@ -10,4 +10,4 @@ readelf --wide --section-headers -- "$1" | awk '
     !found { for (i = 1; i <= NF; ++i) if ($i == ".text") { print $(i + 2); found = 1; break } }
     END { if (!found) exit 1 }
 '
-readelf --wide --symbols -- "$1" | awk '$4 == "FUNC" && $7 ~ /^[0-9]+$/ && $3 > 0 {print $2, $3}'
+readelf --wide --symbols --sym-base=10 -- "$1" | awk '$4 == "FUNC" && $7 ~ /^[0-9]+$/ && $3 > 0 {print $2, $3}'

@@ -23,7 +23,9 @@ import ghidra.program.database.ProgramBuilder;
 import ghidra.program.database.SpecExtension;
 import ghidra.program.model.address.*;
 import ghidra.program.model.data.*;
+import ghidra.program.model.lang.*;
 import ghidra.program.model.listing.*;
+import ghidra.program.model.pcode.*;
 import ghidra.program.model.symbol.*;
 import ghidra.util.exception.CancelledException;
 import ghidra.util.task.TaskMonitor;
@@ -98,8 +100,8 @@ public final class CompareStack {
                 "8b0c25004000008b0c250060000048c7c1fc4f000048892425fc4f0000488b018950f8c3",
                 // A byte from a calculated read-only address changes a stack reference.
                 "b9f05f00004883c1100fb611488d04948948f8c3",
-                // Compiler injection of RDPMC with known or unknown ECX.
-                "4883ec20b9080000000f338b4424104883c430c3",
+                // The generated RDPMC input is known only after a calculated read of read-only RAM.
+                "4883ec20b9fc5f000083c10c8b0983c1070f338b4424104883c430c3",
                 "4883ec200f338b4424104883c430c3",
                 // Previously declared outlying slots and stack-reference offsets.
                 "48894424e8c3",
@@ -446,7 +448,7 @@ public final class CompareStack {
             String reference = switch ((int) entry) {
                 case 0x1600 -> "R 00001600 00001609 0 -16 ";
                 case 0x3200 -> "R 00003200 00003206 1 -8 ";
-                case 0x3500 -> "R 00003500 0000350b 1 -8 ";
+                case 0x3500 -> "R 00003500 00003513 1 -8 ";
                 case 0x3600 -> "R 00003600 00003606 1 -16 ";
                 case 0x3900 -> "R 00003900 0000390b 0 -16 ";
                 case 0x3a00 -> "R 00003a00 00003a0a 0 -16 ";
@@ -467,6 +469,80 @@ public final class CompareStack {
         depths(p, workers);
         injectedReference(p, workers, space.getAddress(0x3a00), "R 00003a00 00003a0a 0 " + offset + " ");
         System.out.println("PASS branched call fixup, compiler userop and runtime-target return injection");
+        runtimeUseropComparison(p, workers);
+    }
+
+    private static void runtimeUseropComparison(Program p, int workers) throws Exception {
+        var library = p.getCompilerSpec().getPcodeInjectLibrary();
+        var registration = PcodeInjectLibrary.class.getDeclaredMethod("registerProgramInject", List.class);
+        registration.setAccessible(true); // Test-only, on this isolated Program's own compiler spec.
+        var saved = library.getProgramPayloads();
+        List<InjectPayloadSleigh> originals = saved == null ? List.of() : List.of(saved);
+        List<InjectPayloadSleigh> replacement = new ArrayList<>(originals);
+        replacement.removeIf(payload -> "rdpmc".equals(payload.getName()));
+        replacement.add(new RuntimeCounterPayload());
+        registration.invoke(library, replacement);
+        try {
+            var code = p.getAddressFactory().getDefaultAddressSpace();
+            Function reader = p.getFunctionManager().getFunctionAt(code.getAddress(0x3500));
+            var snapshot = new Snapshot(p, true, false);
+            try (var nativeTrace = new NativeBatch.Session()) {
+                var first = runtimeInputs(snapshot, reader, nativeTrace, List.of());
+                require(first.probes().stream().anyMatch(probe -> probe.address() == 0x6008 && probe.width() == 4),
+                    "Generated userop did not exercise the initial RAM probe");
+                var second = runtimeInputs(snapshot, reader, nativeTrace, first.probes());
+                require(second.dynamic().stream().anyMatch(probe -> probe.kind() == 2 &&
+                    probe.address().equals(code.getAddress(0x3511)) && probe.values().equals(List.of(8L))),
+                    "Generated userop did not request the resolved runtime value");
+            }
+            depths(p, workers);
+            injectedReference(p, workers, code.getAddress(0x3500), "R 00003500 00003513 1 -4 ");
+            injectedReference(p, workers, code.getAddress(0x3600), "R 00003600 00003606 1 -16 ");
+        }
+        finally {
+            registration.invoke(library, originals);
+        }
+        System.out.println("PASS generated userop with known and unknown runtime arguments");
+    }
+
+    private static WriteBack.Result runtimeInputs(Snapshot snapshot, Function function,
+            NativeBatch.Session trace, List<WriteBack.Probe> supplied) throws Exception {
+        var input = new Packet();
+        input.put(Packet.MAGIC);
+        input.put(1);
+        input.put(1);
+        input.put(0);
+        var job = snapshot.write(input, function, function.getVariables(VariableFilter.STACK_VARIABLE_FILTER),
+            MONITOR, supplied, List.of());
+        input.set(3, input.size() - 4);
+        return WriteBack.decode(trace.run(input, MONITOR), List.of(job))[0];
+    }
+
+    private static final class RuntimeCounterPayload extends InjectPayloadCallother {
+        RuntimeCounterPayload() {
+            super("GooseStack generated userop fixture");
+            name = "rdpmc";
+        }
+
+        @Override
+        public PcodeOp[] getPcode(Program p, InjectContext context) {
+            if (context.inputlist.size() != 1 || !context.inputlist.getFirst().isConstant()) {
+                throw new AssertionError("Runtime fixture requires a concrete compiler input");
+            }
+            long selector = context.inputlist.getFirst().getOffset();
+            if (selector < 0 || selector > 64) {
+                return null;
+            }
+            var constant = p.getAddressFactory().getConstantSpace();
+            Varnode sp = new Varnode(p.getRegister("RSP").getAddress(), 8);
+            Varnode shift = new Varnode(constant.getAddress(selector + 4), 8);
+            Varnode output = context.output.getFirst();
+            Varnode stamp = new Varnode(constant.getAddress(7), output.getSize());
+            return new PcodeOp[]{
+                new PcodeOp(new SequenceNumber(context.baseAddr, 0), PcodeOp.INT_ADD, new Varnode[]{sp, shift}, sp),
+                new PcodeOp(new SequenceNumber(context.baseAddr, 1), PcodeOp.COPY, new Varnode[]{stamp}, output)
+            };
+        }
     }
 
     private static void injectedReference(Program p, int workers, Address entry, String reference)
