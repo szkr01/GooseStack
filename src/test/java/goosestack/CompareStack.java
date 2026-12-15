@@ -97,7 +97,10 @@ public final class CompareStack {
                 // Allocate pages in 0x4000, 0x6000, 0x5000 order, then cross the gap.
                 "8b0c25004000008b0c250060000048c7c1fc4f000048892425fc4f0000488b018950f8c3",
                 // A byte from a calculated read-only address changes a stack reference.
-                "b9f05f00004883c1100fb611488d04948948f8c3"
+                "b9f05f00004883c1100fb611488d04948948f8c3",
+                // Compiler injection of RDPMC with known or unknown ECX.
+                "4883ec20b9080000000f338b4424104883c430c3",
+                "4883ec200f338b4424104883c430c3"
             });
             fixtures(ProgramBuilder._X86, "windows", workers, new String[] {
                 "5589e583ec108b45088945fc8b45fcc9c3",
@@ -359,13 +362,23 @@ public final class CompareStack {
                   </pcode>
                 </callotherfixup>
                 """, MONITOR);
+            extension.addReplaceCompilerSpecExtension("""
+                <callotherfixup targetop="rdpmc">
+                  <pcode><input name="counter"/><output name="stamp"/>
+                    <body><![CDATA[
+                      RSP = RSP + zext(counter);
+                      stamp = 5;
+                    ]]></body>
+                  </pcode>
+                </callotherfixup>
+                """, MONITOR);
             p.getFunctionManager().getFunctionAt(space.getAddress(0x1700)).setCallFixup("goose_test_branches");
         }
         finally {
             p.endTransaction(setup, true);
         }
         depths(p, workers);
-        for (long entry : List.of(0x1600L, 0x3200L)) {
+        for (long entry : List.of(0x1600L, 0x3200L, 0x3500L, 0x3600L)) {
             var selection = new AddressSet(space.getAddress(entry));
             for (int flags = 0; flags < 4; flags++) {
                 List<String> expected = null;
@@ -376,8 +389,12 @@ public final class CompareStack {
                         List<String> actual = snapshot(p);
                         if (expected == null) {
                             expected = actual;
-                            String expectedRef = entry == 0x1600 ? "R 00001600 00001609 0 -16 " :
-                                "R 00003200 00003206 1 -8 ";
+                            String expectedRef = switch ((int) entry) {
+                                case 0x1600 -> "R 00001600 00001609 0 -16 ";
+                                case 0x3200 -> "R 00003200 00003206 1 -8 ";
+                                case 0x3500 -> "R 00003500 0000350b 1 -8 ";
+                                default -> "R 00003600 00003606 1 -16 ";
+                            };
                             require(actual.stream().anyMatch(s -> s.startsWith(expectedRef)),
                                 "Stock did not apply the expected compiler injection: " + expectedRef
                                     + " refs=" + actual.stream().filter(s -> s.startsWith("R ")).toList());

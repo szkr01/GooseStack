@@ -252,6 +252,16 @@ fn walk(words: const i32[:], code: Instruction[:], ops: Op[:], entry: i32, sp: i
                         next = -1;
                         break;
                     }
+                } else if op.guard_count != 0 {
+                    var arguments = Reader { words, op.data };
+                    var ready = true;
+                    for i in op.guard_count {
+                        if !numeric(read(mem, arguments.input())) { ready = false; break; }
+                    }
+                    if !ready {
+                        write(mem, op.dest, Value { .. });
+                        at = ins.first + op.raw_fall;
+                    }
                 } else if op.dest != 0 {
                     let a = read(mem, op.a);
                     let b = read(mem, op.b);

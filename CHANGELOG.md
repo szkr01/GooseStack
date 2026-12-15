@@ -13,7 +13,7 @@
 - Single-instruction MIPS delay-slot support, including conditional branches, branch-likely and calls.
 - Isolated package smoke testing on Linux.
 - Windows and Linux CI compare the packaged extension and smoke-test Auto Analyze; version tags publish verified ZIPs and SHA-256 checksums.
-- Native branched direct call fixups, fixed-argument compiler userops, and ABI return injections for direct and computed calls.
+- Native branched direct call fixups, ABI return injections for direct and computed calls, and compiler userops with literal or runtime-known arguments.
 
 ### Changed
 

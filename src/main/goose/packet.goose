@@ -5,7 +5,7 @@ import values;
 struct Reader { words: const i32[:], at: i64 }
 struct Op {
     code: i32, dest: i32, a: Input, b: Input, data: i64,
-    raw_fall: i32 = -1, raw_taken: i32 = -1
+    raw_fall: i32 = -1, raw_taken: i32 = -1, guard_count: i32 = 0
 }
 struct Instruction {
     first: i64, end: i64, next: i32, flags: i32, lea: i32,
@@ -96,8 +96,15 @@ fn instructions(r: Reader&, n: i32, flags: i32, code: Instruction[>..]&, ops: Op
                 },
                 _ => {
                     op.dest = r.word();
-                    op.a = r.input();
-                    op.b = r.input();
+                    if (tag & 1024) != 0 {
+                        op.raw_fall = r.word();
+                        op.guard_count = r.word();
+                        op.data = r.at;
+                        for k in op.guard_count { r.input(); }
+                    } else {
+                        op.a = r.input();
+                        op.b = r.input();
+                    }
                 }
             }
             ops.push(op);

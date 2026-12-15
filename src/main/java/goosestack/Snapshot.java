@@ -55,6 +55,7 @@ final class Snapshot {
     private final List<Function> inlineFunctions;
     private final Map<Address, Integer> inlineEntries = new HashMap<>();
     private boolean loadsPointers;
+    private boolean inGuardedInstruction;
 
     Snapshot(Program program, boolean locals, boolean params) {
         this(program, locals, params, false);
@@ -136,6 +137,10 @@ final class Snapshot {
             return 0;
         }
         if (node.isUnique()) {
+            if (inGuardedInstruction && !injection.isScratch(node) &&
+                node.getOffset() + node.getSize() > Injection.SCRATCH_BASE) {
+                throw new Unsupported("unique overlaps injection scratch");
+            }
             return location(node.getOffset(), node.getSize(), true);
         }
         if (node.isRegister()) {
@@ -249,9 +254,6 @@ final class Snapshot {
                 if ((checked++ & 255) == 0) {
                     monitor.checkCancelled();
                 }
-                if (!ins.getFlowType().isCall()) {
-                    continue;
-                }
                 for (PcodeOp op : injection.expand(ins, ins.getPcode(true)).ops()) {
                     if (op.getOpcode() == PcodeOp.CALLIND) {
                         // A computed address can resolve without a listing reference.
@@ -287,6 +289,7 @@ final class Snapshot {
         memoryInputs.clear();
         pointers.clear();
         loadsPointers = false;
+        inGuardedInstruction = false;
         if (sp == null || sp.getBitLength() > 64 || defaultModel == null ||
                 !program.getLanguage().supportsPcode()) {
             throw new Unsupported("language");
@@ -521,6 +524,7 @@ final class Snapshot {
         PcodeOp[] original = ins.getPcode(true);
         Injection.InstructionCode expanded = injection.expand(ins, original);
         List<PcodeOp> ops = expanded.ops();
+        inGuardedInstruction = !expanded.guards().isEmpty();
         boolean memory = lea;
         int loadWidth = 0;
         for (PcodeOp op : ops) {
@@ -582,7 +586,18 @@ final class Snapshot {
             boolean injected = expanded.inserted().contains(op);
             var resume = expanded.resumes().get(op);
             Integer returnEnd = expanded.returnEnds().get(op);
-            out.put(type | (injected ? 128 : 0) | (resume != null ? 256 : 0) | (returnEnd != null ? 512 : 0));
+            var guard = expanded.guards().get(op);
+            out.put(type | (injected ? 128 : 0) | (resume != null ? 256 : 0) |
+                (returnEnd != null ? 512 : 0) | (guard != null ? 1024 : 0));
+            if (guard != null) {
+                out.put(storage(op.getOutput()));
+                out.put(guard.end());
+                out.put(guard.arguments().size());
+                for (Varnode argument : guard.arguments()) {
+                    input(out, argument);
+                }
+                continue;
+            }
             switch (type) {
                 case PcodeOp.BRANCH, PcodeOp.CBRANCH -> {
                     Varnode dest = op.getInput(0);
@@ -639,6 +654,7 @@ final class Snapshot {
                 }
             }
         }
+        inGuardedInstruction = false;
     }
 
     private void call(Packet out, PcodeOp op, Instruction ins, Address fall) {

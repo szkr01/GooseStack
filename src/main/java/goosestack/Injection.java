@@ -2,7 +2,7 @@ package goosestack;
 
 import java.util.*;
 
-import ghidra.program.model.address.Address;
+import ghidra.program.model.address.*;
 import ghidra.program.model.lang.*;
 import ghidra.program.model.listing.*;
 import ghidra.program.model.pcode.*;
@@ -10,10 +10,14 @@ import ghidra.program.model.pcode.*;
 /** Materialize compiler-provided P-code, keeping relative jumps local to each emitted snippet. */
 final class Injection {
     record InstructionCode(List<PcodeOp> ops, Set<PcodeOp> inserted, Map<PcodeOp, Resume> resumes,
-        Map<PcodeOp, Integer> returnEnds) {}
+        Map<PcodeOp, Integer> returnEnds, Map<PcodeOp, Guard> guards) {}
+    record Guard(List<Varnode> arguments, int end) {}
     record Resume(int fallthrough, int taken) {}
     private record Branch(int output, int target, PcodeOp op) {}
 
+    static final int SCRATCH_BASE = 0x3f0000;
+    private final AddressSpace scratch = new GenericAddressSpace("GooseUserOp", 32,
+        AddressSpace.TYPE_UNIQUE, Short.MAX_VALUE);
     private final Program program;
     private final PcodeInjectLibrary library;
     private final PrototypeModel defaultModel;
@@ -43,13 +47,15 @@ final class Injection {
             }
         }
         if (!needs) {
-            return new InstructionCode(Arrays.asList(original), Set.of(), Map.of(), Map.of());
+            return new InstructionCode(Arrays.asList(original), Set.of(), Map.of(), Map.of(), Map.of());
         }
         var output = new ArrayList<PcodeOp>(original.length);
         Set<PcodeOp> inserted = Collections.newSetFromMap(new IdentityHashMap<>());
         Map<PcodeOp, Resume> rawResumes = new IdentityHashMap<>();
         Map<PcodeOp, Integer> returnEnds = new IdentityHashMap<>();
-        int[] positions = emit(ins, original, output, inserted, rawResumes, returnEnds, new HashSet<>(), 0);
+        Map<PcodeOp, Guard> guards = new IdentityHashMap<>();
+        int[] positions = emit(ins, original, output, inserted, rawResumes, returnEnds,
+            guards, new int[] { SCRATCH_BASE }, new HashSet<>(), 0);
         Map<PcodeOp, Resume> resumes = new IdentityHashMap<>();
         for (var entry : rawResumes.entrySet()) {
             var raw = entry.getValue();
@@ -57,12 +63,12 @@ final class Injection {
                 raw.fallthrough() < 0 ? -1 : positions[Math.min(raw.fallthrough(), original.length)],
                 raw.taken() < 0 ? -1 : positions[Math.min(raw.taken(), original.length)]));
         }
-        return new InstructionCode(output, inserted, resumes, returnEnds);
+        return new InstructionCode(output, inserted, resumes, returnEnds, guards);
     }
 
     private int[] emit(Instruction ins, PcodeOp[] chunk, List<PcodeOp> output, Set<PcodeOp> inserted,
             Map<PcodeOp, Resume> resumes, Map<PcodeOp, Integer> returnEnds,
-            Set<Address> activeFixups, int depth) {
+            Map<PcodeOp, Guard> guards, int[] scratchAt, Set<Address> activeFixups, int depth) {
         if (depth > 32 || output.size() > 16384) {
             throw new Snapshot.Unsupported("injection expansion limit");
         }
@@ -78,9 +84,9 @@ final class Injection {
                     Function target = program.getFunctionManager().getFunctionAt(dest);
                     if (target != null && target.getCallFixup() != null && activeFixups.add(dest)) {
                         InjectPayload fixup = library.getPayload(InjectPayload.CALLFIXUP_TYPE, target.getCallFixup());
-                        PcodeOp[] replacement = materialize(fixup, ins, target.getEntryPoint(), null);
+                        PcodeOp[] replacement = materialize(fixup, ins, target.getEntryPoint(), null, List.of());
                         if (replacement != null && replacement.length != 0) {
-                            emit(ins, replacement, output, inserted, resumes, returnEnds, activeFixups, depth + 1);
+                            emit(ins, replacement, output, inserted, resumes, returnEnds, guards, scratchAt, activeFixups, depth + 1);
                             stockOrigin = index + 1 - replacement.length;
                             activeFixups.remove(dest);
                             continue;
@@ -91,9 +97,9 @@ final class Injection {
                     if (target == null || !target.isInline()) {
                         PrototypeModel model = target == null ? null : target.getCallingConvention();
                         InjectPayload payload = returnPayload(model == null ? defaultModel : model);
-                        PcodeOp[] replacement = materialize(payload, ins, dest, null);
+                        PcodeOp[] replacement = materialize(payload, ins, dest, null, List.of());
                         if (replacement != null && replacement.length != 0) {
-                            emit(ins, replacement, output, inserted, resumes, returnEnds, activeFixups, depth + 1);
+                            emit(ins, replacement, output, inserted, resumes, returnEnds, guards, scratchAt, activeFixups, depth + 1);
                             stockOrigin = index + 1 - replacement.length;
                         }
                     }
@@ -105,12 +111,12 @@ final class Injection {
                         // materialize with both addresses null. Use the same body
                         // for every computed target only when the compiler agrees.
                         PcodeOp[] replacement = sharedIndirectReturn
-                            ? materialize(defaultReturn, ins, null, null) : null;
+                            ? materialize(defaultReturn, ins, null, null, List.of()) : null;
                         if (replacement == null) {
                             throw new Snapshot.Unsupported("target-dependent call mechanism injection");
                         }
                         if (replacement.length != 0) {
-                            emit(ins, replacement, output, inserted, resumes, returnEnds, activeFixups, depth + 1);
+                            emit(ins, replacement, output, inserted, resumes, returnEnds, guards, scratchAt, activeFixups, depth + 1);
                             stockOrigin = index + 1 - replacement.length;
                             returnEnds.put(op, output.size());
                         }
@@ -118,13 +124,47 @@ final class Injection {
                 }
                 case PcodeOp.CALLOTHER -> {
                     InjectPayload payload = userPayload(op);
-                    PcodeOp[] replacement = materialize(payload, ins, null, op);
-                    if (replacement != null) {
-                        emit(ins, replacement, output, inserted, resumes, returnEnds, activeFixups, depth + 1);
-                        stockOrigin = index + 1 - replacement.length;
-                    }
-                    else {
+                    if (payload == null) {
                         output.add(op);
+                        continue;
+                    }
+                    List<Varnode> arguments = new ArrayList<>(op.getNumInputs() - 1);
+                    List<Varnode> dynamic = new ArrayList<>();
+                    List<PcodeOp> copies = new ArrayList<>();
+                    for (int i = 1; i < op.getNumInputs(); i++) {
+                        Varnode value = op.getInput(i);
+                        if (value.isConstant()) {
+                            arguments.add(value);
+                        }
+                        else {
+                            if (payload.getClass() != InjectPayloadCallother.class ||
+                                value.getSize() < 1 || value.getSize() > 255 || scratchAt[0] >= 0x400000) {
+                                throw new Snapshot.Unsupported("dynamic compiler userop");
+                            }
+                            Varnode temporary = new Varnode(scratch.getAddress(scratchAt[0]), value.getSize());
+                            scratchAt[0] += 256;
+                            copies.add(new PcodeOp(op.getSeqnum(), PcodeOp.COPY, new Varnode[]{value}, temporary));
+                            arguments.add(temporary);
+                            dynamic.add(value);
+                        }
+                    }
+                    PcodeOp[] replacement = materialize(payload, ins, null, op, arguments);
+                    if (replacement == null) {
+                        if (!dynamic.isEmpty()) {
+                            throw new Snapshot.Unsupported("unmaterialized compiler userop");
+                        }
+                        output.add(op);
+                        continue;
+                    }
+                    if (!dynamic.isEmpty()) {
+                        output.add(op);
+                        output.addAll(copies);
+                    }
+                    emit(ins, replacement, output, inserted, resumes, returnEnds, guards,
+                        scratchAt, activeFixups, depth + 1);
+                    stockOrigin = index + 1 - replacement.length;
+                    if (!dynamic.isEmpty()) {
+                        guards.put(op, new Guard(List.copyOf(dynamic), output.size()));
                     }
                 }
                 case PcodeOp.BRANCH, PcodeOp.CBRANCH -> {
@@ -168,6 +208,10 @@ final class Injection {
         return positions;
     }
 
+    boolean isScratch(Varnode node) {
+        return node.getAddress().getAddressSpace() == scratch;
+    }
+
     boolean handlesIndirectReturn(PrototypeModel model) {
         return sharedIndirectReturn && returnPayload(model) == defaultReturn;
     }
@@ -196,7 +240,8 @@ final class Injection {
         return library.getPayload(InjectPayload.CALLOTHERFIXUP_TYPE, name);
     }
 
-    private PcodeOp[] materialize(InjectPayload payload, Instruction ins, Address target, PcodeOp userop) {
+    private PcodeOp[] materialize(InjectPayload payload, Instruction ins, Address target, PcodeOp userop,
+            List<Varnode> arguments) {
         if (payload == null) {
             return null;
         }
@@ -205,14 +250,7 @@ final class Injection {
         context.nextAddr = context.baseAddr.add(ins.getDefaultFallThroughOffset());
         context.callAddr = context.refAddr = target;
         if (userop != null) {
-            context.inputlist = new ArrayList<>(userop.getNumInputs() - 1);
-            for (int i = 1; i < userop.getNumInputs(); i++) {
-                Varnode value = userop.getInput(i);
-                if (!value.isConstant()) {
-                    throw new Snapshot.Unsupported("state-dependent userop injection");
-                }
-                context.inputlist.add(value);
-            }
+            context.inputlist = new ArrayList<>(arguments);
             context.output = new ArrayList<>();
             if (userop.getOutput() != null) {
                 context.output.add(userop.getOutput());
