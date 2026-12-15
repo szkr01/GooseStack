@@ -5,6 +5,7 @@
 ### Fixed
 
 - Do not collapse unresolved memory or temporary operands to zero merely because they share storage.
+- Use the same native size limit throughout the framed transport, including packets above 32 MiB.
 
 ## [0.1.0-beta.4] - 2026-12-15
 

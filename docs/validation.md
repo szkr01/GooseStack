@@ -103,12 +103,15 @@ not full Auto Analyze comparisons.
 The beta.4 test fixture contains one x86-64 function with 280,007
 instructions, above the previous 262,144-instruction ceiling. All depths,
 both stack references and the one local variable matched on Linux
-without delegation.
+without delegation. A second fixture contains one 960,007-instruction
+function and transmits a 34,560,848-byte frame, above the previous 32 MiB
+transport ceiling. Stock and GooseStack match all depths, both references
+and the local variable without delegation on this case as well.
 
 ```sh
-bash tools/oversized-fixture.sh build/samples/oversized.so
+bash tools/oversized-fixture.sh build/samples/oversized.so 480000
 bash tools/elf-symbol-ranges.sh build/samples/oversized.so > build/samples/oversized.tsv
-gradle compareStack -Pbinary=build/samples/oversized.so -PsymbolRanges=build/samples/oversized.tsv -Pdepths -Prounds=0 -Pheap=2200m
+gradle compareStack -Pbinary=build/samples/oversized.so -PsymbolRanges=build/samples/oversized.tsv -Pdepths -PminDepthPacketBytes=33554433 -Prounds=0 -Pheap=3g
 ```
 
 ## Windows scaling

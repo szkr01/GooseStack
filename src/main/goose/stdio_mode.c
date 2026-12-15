@@ -26,7 +26,8 @@ int32_t stack_read_frame_size(void) {
     if (n != 4) return -2;
     uint32_t size = (uint32_t)h[0] | (uint32_t)h[1] << 8 |
         (uint32_t)h[2] << 16 | (uint32_t)h[3] << 24;
-    return size <= (32u << 20) ? (int32_t)size : -2;
+    /* main.goose enforces the native frame limit before allocating. */
+    return size <= INT32_MAX ? (int32_t)size : -2;
 }
 
 bool stack_read_frame(struct stack_bytes s) {

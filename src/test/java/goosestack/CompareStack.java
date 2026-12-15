@@ -35,7 +35,13 @@ import ghidra.util.task.TaskMonitorAdapter;
 public final class CompareStack {
     private static final TaskMonitor MONITOR = new TaskMonitorAdapter(true);
 
+    private static long minDepthPacketBytes;
+
     public static void main(String[] args) throws Exception {
+        minDepthPacketBytes = args.length > 10 ? Long.parseLong(args[10]) : 0;
+        require(minDepthPacketBytes >= 0 && minDepthPacketBytes <= Packet.MAX_BYTES &&
+            (minDepthPacketBytes == 0 || (!args[1].isEmpty() && Boolean.parseBoolean(args[5]))),
+            "A packet-size assertion requires a binary and depth comparison");
         Application.initializeApplication(new GhidraApplicationLayout(new File(args[0])),
             new HeadlessGhidraApplicationConfiguration());
         int workers = Integer.parseInt(args[3]);
@@ -1200,14 +1206,18 @@ public final class CompareStack {
         int compared = 0, differences = 0;
         Map<String, Integer> skipped = new TreeMap<>();
         int noInstruction = 0;
-        while (functions.hasNext()) {
+        long maxDepthPacketBytes = 0;
+        Function deferred = null;
+        while (deferred != null || functions.hasNext()) {
             List<Snapshot.Job> jobs = new ArrayList<>();
             Packet input = new Packet();
             input.put(Packet.MAGIC);
             input.put(workers);
             input.put(0);
-            while (functions.hasNext() && jobs.size() < 512 && input.size() < Packet.MAX_BYTES / 8) {
-                Function f = functions.next();
+            while ((deferred != null || functions.hasNext()) && jobs.size() < 512 &&
+                    input.size() < Packet.BATCH_WORDS) {
+                Function f = deferred != null ? deferred : functions.next();
+                deferred = null;
                 if (f.isThunk()) {
                     continue;
                 }
@@ -1223,17 +1233,22 @@ public final class CompareStack {
                     input.set(pos, input.size() - pos - 1);
                 }
                 catch (Snapshot.Unsupported e) {
+                    input.truncate(pos);
+                    if (Packet.LIMIT.equals(e.getMessage()) && !jobs.isEmpty()) {
+                        deferred = f;
+                        break;
+                    }
                     int count = skipped.merge(e.getMessage(), 1, Integer::sum);
                     if (count <= 3) {
                         System.out.printf("DEPTH SKIP %s %s%n", f.getEntryPoint(), e.getMessage());
                     }
-                    input.truncate(pos);
                 }
             }
             if (jobs.isEmpty()) {
                 continue;
             }
             input.set(2, jobs.size());
+            maxDepthPacketBytes = Math.max(maxDepthPacketBytes, (long)input.size() * Integer.BYTES);
             WriteBack.Result[] reply;
             try (var session = new NativeBatch.Session()) {
                 reply = ResolveMemory.run(session, snapshot, input, jobs, workers, MONITOR);
@@ -1268,9 +1283,11 @@ public final class CompareStack {
                 }
             }
         }
-        System.out.printf("Depths compared=%d differences=%d skippedFunctions=%s noEntryInstruction=%d%n",
-            compared, differences, skipped, noInstruction);
+        System.out.printf("Depths compared=%d differences=%d skippedFunctions=%s noEntryInstruction=%d maxPacketBytes=%d%n",
+            compared, differences, skipped, noInstruction, maxDepthPacketBytes);
         require(compared > 0 && differences == 0, "stack depth mismatch");
+        require(maxDepthPacketBytes >= minDepthPacketBytes && (minDepthPacketBytes == 0 || skipped.isEmpty()),
+            "The expected depth packet size must be tested natively");
     }
 
     private static void benchmark(File binary, int rounds, int workers, int flags, boolean trace,
