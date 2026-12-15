@@ -59,17 +59,13 @@ fn access(mem: Memory&, frame: Frame&, words: const i32[:], code: Instruction[:]
         let offset = (addr.bits & 4095) as i64;
         let key = addr.bits - offset as u64;
         let page = mem.pages.get_or_insert(key, 0x800000 + mem.pages.count * 4096);
-        let base = page + offset;
-        if offset + size > 4096 {
-            let next = mem.pages.get_or_insert(key + 4096, 0x800000 + mem.pages.count * 4096);
-            if next != base - offset + 4096 { mem.missing_ram = true; return; }
-        }
+        let span = ram_span(mem, page, key, offset, size);
         if op.code == 3 {
             let v = read(mem, op.b);
-            store(mem, base, size, 0, v);
+            store_span(mem, span, size, 0, v);
         } else {
             let check_missing = addr.bits >= mem.ram_min && addr.bits <= mem.ram_max;
-            write(mem, op.b.id, ram_load(mem, base, size, check_missing));
+            write(mem, op.b.id, ram_load(mem, span, size, check_missing));
         }
         return;
     }
@@ -271,29 +267,27 @@ fn analyze(words: const i32[:], result: i32[>..]&) {
     var pages = dictionary<u64, i64> {};
     var ram_initial = dictionary<i64, Value> {};
     var ram_bytes = dictionary<i64, u8> {};
-    var mem = Memory { (flags & 8) != 0, 0, false, 0x30000000, cells, trail, callees, pages,
-        ram_initial, ram_bytes };
-    write(mem, sp, Value { 0, STACK });
     let context = r.word();
-    for i in context {
-        let id = r.word();
-        write(mem, id, number(r.wide()));
-    }
+    let context_at = r.at;
+    r.at += context as i64 * 3;
     var code: Instruction[>..] = [];
     var ops: Op[>..] = [];
     instructions(r, count, flags, code, ops);
-    mem.ram_min = r.wide();
-    mem.ram_max = r.wide();
+    let ram_min = r.wide();
+    let ram_max = r.wide();
     let initial = r.word();
+    let initial_at = r.at;
     for i in initial {
-        let id = r.word();
-        let arg = r.input();
-        ram_initialize(mem, id, read(mem, arg));
+        r.word();
+        r.input();
     }
     let mapped = r.word();
+    var page_addresses: u64[>..] = [];
+    page_addresses.resize(mapped, 0);
     for i in mapped {
         let address = r.wide();
         let page = r.word();
+        page_addresses[page] = address;
         pages.insert(address, 0x200000 + (page as i64 << 12));
     }
     let targets = r.word();
@@ -305,6 +299,19 @@ fn analyze(words: const i32[:], result: i32[>..]&) {
         r.at += killed;
     }
     if r.at != words.len { abort("bad instruction packet"); }
+    var mem = Memory { (flags & 8) != 0, 0, false, 0x30000000, cells, trail, callees, pages,
+        page_addresses, ram_initial, ram_bytes, false, ram_min, ram_max };
+    write(mem, sp, Value { 0, STACK });
+    r.at = context_at;
+    for i in context {
+        let id = r.word();
+        write(mem, id, number(r.wide()));
+    }
+    r.at = initial_at;
+    for i in initial {
+        let id = r.word();
+        ram_initialize(mem, id, read(mem, r.input()));
+    }
     var frame = Frame { flags, boundary, width(sp), refs, slots, seen };
     var depths: i32[>..] = [];
     if (flags & 16) != 0 { depths.resize(count, 2147483647); }

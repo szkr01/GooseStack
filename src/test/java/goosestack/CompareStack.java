@@ -93,7 +93,9 @@ public final class CompareStack {
                 // A complete write of zero is distinct from zero-initialized memory.
                 "b901600000c601000fb6014889e24829c28b42f8c3",
                 // Fixed compiler userop injections may change the caller's stack.
-                "4883ec200f318b4424104883c430c3"
+                "4883ec200f318b4424104883c430c3",
+                // Allocate pages in 0x4000, 0x6000, 0x5000 order, then cross the gap.
+                "8b0c25004000008b0c250060000048c7c1fc4f000048892425fc4f0000488b018950f8c3"
             });
             fixtures(ProgramBuilder._X86, "windows", workers, new String[] {
                 "5589e583ec108b45088945fc8b45fcc9c3",

@@ -108,12 +108,8 @@ final class Snapshot {
             Address page = node.getAddress().subtract(index);
             int id = pages.computeIfAbsent(page, k -> pages.size());
             if (index + node.getSize() > 4096) {
-                // A fixed operand spanning two pages needs two consecutive tokens.
-                Address next = page.addWrap(4096);
-                int nextId = pages.computeIfAbsent(next, k -> pages.size());
-                if (nextId != id + 1 || nextId >= 512 || next.compareTo(page) <= 0) {
-                    throw new Unsupported("noncontiguous RAM pages");
-                }
+                // Adjacent addresses need not have adjacent compact page IDs.
+                pages.computeIfAbsent(page.addWrap(4096), k -> pages.size());
             }
             return 0x20000000 | location((long) id * 4096 + index, node.getSize(), false);
         }

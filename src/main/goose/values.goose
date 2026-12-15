@@ -14,10 +14,15 @@ struct Value { bits: u64, kind: i32 }
 struct Input { id: i32, immediate: u64 = 0 }
 struct Cell { value: Value, base: i64, size: i32, epoch: i32, written: i32 }
 struct Change { key: i64, old: Cell }
+struct Span { base: i64, split: i64 = 256, next: i64 = 0 }
+
+fn byte_key(span: Span, index: i64) -> i64 {
+    if index < span.split { span.base + index } else { span.next + index - span.split }
+}
 struct Memory {
     big: bool, epoch: i32, saving: bool, next_symbol: i32,
     cells: dictionary<i64, Cell>&, trail: Change[>..<]&, callees: dictionary<u64, i64>&,
-    pages: dictionary<u64, i64>&,
+    pages: dictionary<u64, i64>&, page_addresses: const u64[:],
     ram_initial: dictionary<i64, Value>&, ram_bytes: dictionary<i64, u8>&,
     missing_ram: bool = false,
     ram_min: u64 = 0, ram_max: u64 = 0xffffffffffffffff
@@ -38,11 +43,12 @@ fn signed(x: u64, size: i32) -> i64 {
 // Registers, instruction-local uniques and stack memory have disjoint key ranges.
 // Only a complete symbolic write can reconstitute a pointer. Constants can be
 // recovered piecemeal, including from an overlapping subregister.
-fn load(mem: Memory&, base: i64, size: i32, epoch: i32) -> Value {
+fn load_span(mem: Memory&, span: Span, size: i32, epoch: i32) -> Value {
+    let base = span.base;
     if size <= 0 { return Value { .. }; }
     var result = Value { .. };
     for i in size {
-        let cell = mem.cells.get(base + i);
+        let cell = mem.cells.get(byte_key(span, i));
         guard cell else { return Value { .. }; }
         if cell.epoch != epoch || cell.value.kind == UNKNOWN { return Value { .. }; }
         if cell.value.kind != NUMBER {
@@ -62,9 +68,14 @@ fn load(mem: Memory&, base: i64, size: i32, epoch: i32) -> Value {
     return result;
 }
 
-fn store(mem: Memory&, base: i64, size: i32, epoch: i32, value: Value) {
+fn load(mem: Memory&, base: i64, size: i32, epoch: i32) -> Value {
+    return load_span(mem, Span { base, .. }, size, epoch);
+}
+
+fn store_span(mem: Memory&, span: Span, size: i32, epoch: i32, value: Value) {
+    let base = span.base;
     for i in size {
-        let key = base + i;
+        let key = byte_key(span, i);
         var cell .= mem.cells.get_or_insert(key, Cell { .. });
         if mem.saving { mem.trail.push(Change { key, cell }); }
         var v = value;
@@ -77,19 +88,40 @@ fn store(mem: Memory&, base: i64, size: i32, epoch: i32, value: Value) {
     }
 }
 
-fn ram_initialize(mem: Memory&, id: i32, v: Value) {
+fn store(mem: Memory&, base: i64, size: i32, epoch: i32, value: Value) {
+    store_span(mem, Span { base, .. }, size, epoch, value);
+}
+
+fn ram_span(mem: Memory&, page: i64, raw: u64, offset: i64, size: i32) -> Span {
+    let base = page + offset;
+    let available = 4096 - offset;
+    if size <= available { return Span { base, .. }; }
+    let next = mem.pages.get_or_insert(raw + 4096, 0x800000 + mem.pages.count * 4096);
+    return Span { base, available, next };
+}
+
+fn fixed_span(mem: Memory&, id: i32) -> Span {
     let base = (id >> 8) as i64;
+    let page = base & ~4095;
+    let offset = base - page;
+    if offset + width(id) <= 4096 { return Span { base, .. }; }
+    return ram_span(mem, page, mem.page_addresses[(page - 0x200000) >> 12], offset, width(id));
+}
+
+fn ram_initialize(mem: Memory&, id: i32, v: Value) {
+    let span = fixed_span(mem, id);
     let size = width(id);
-    mem.ram_initial.insert((base << 8) + size, v);
+    mem.ram_initial.insert((span.base << 8) + size, v);
     if v.kind != NUMBER { return; }
     for i in size {
         let pos = if mem.big { size - i - 1 } else { i };
-        mem.ram_bytes.insert(base + i, (v.bits >> (8 * (pos & 7))) as! u8);
+        mem.ram_bytes.insert(byte_key(span, i), (v.bits >> (8 * (pos & 7))) as! u8);
     }
 }
 
-fn ram_load(mem: Memory&, base: i64, size: i32, check_missing: bool) -> Value {
-    let current = load(mem, base, size, 0);
+fn ram_load(mem: Memory&, span: Span, size: i32, check_missing: bool) -> Value {
+    let base = span.base;
+    let current = load_span(mem, span, size, 0);
     if current.kind != UNKNOWN { return current; }
 
     // A whole write of an unknown value also replaces the contents. Otherwise
@@ -98,7 +130,7 @@ fn ram_load(mem: Memory&, base: i64, size: i32, check_missing: bool) -> Value {
     if first && first.value.kind == UNKNOWN && first.base == base && first.size == size {
         var intact = true;
         for i in 1..size {
-            let c = mem.cells.get(base + i);
+            let c = mem.cells.get(byte_key(span, i));
             if !c || c.written != first.written || c.base != base || c.value.kind != UNKNOWN {
                 intact = false;
                 break;
@@ -114,7 +146,7 @@ fn ram_load(mem: Memory&, base: i64, size: i32, check_missing: bool) -> Value {
     // but an all-zero value fetched from the image is never a known constant.
     var bits: u64 = 0;
     for i in size {
-        let byte = mem.ram_bytes.get(base + i);
+        let byte = mem.ram_bytes.get(byte_key(span, i));
         if !byte {
             if check_missing { mem.missing_ram = true; }
             return Value { .. };
@@ -138,7 +170,8 @@ fn read(mem: Memory&, arg: Input) -> Value {
     if arg.id == 0 { return Value { .. }; }
     let epoch: i32 = if arg.id >= 0x40000000 { mem.epoch } else { 0 };
     if arg.id >= 0x20000000 && arg.id < 0x40000000 {
-        return ram_load(mem, arg.id >> 8, width(arg.id), false);
+        let span = fixed_span(mem, arg.id);
+        return ram_load(mem, span, width(arg.id), false);
     }
     let v = load(mem, arg.id >> 8, width(arg.id), epoch);
     // VarnodeContext marks register zero and -1 as suspect on the next
@@ -156,6 +189,11 @@ fn read(mem: Memory&, arg: Input) -> Value {
 fn write(mem: Memory&, id: i32, value: Value) {
     if id <= 0 { return; }
     let epoch: i32 = if id >= 0x40000000 { mem.epoch } else { 0 };
+    if id >= 0x20000000 && id < 0x40000000 {
+        let span = fixed_span(mem, id);
+        store_span(mem, span, width(id), 0, value);
+        return;
+    }
     if value.kind == UNKNOWN && id < 0x20000000 && width(id) >= 2 {
         // An overwritten register starts a new base. Its previous stores must
         // never be visible through an unrelated value of the same register.
