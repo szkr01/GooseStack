@@ -26,7 +26,11 @@ final class WriteBack {
         }
 
         String reason() {
-            return status == 2 ? "unmapped RAM input" : "native limit";
+            return switch (status) {
+                case 2 -> "unmapped RAM input";
+                case 3 -> "inline nesting limit";
+                default -> "native limit";
+            };
         }
     }
 
@@ -46,7 +50,7 @@ final class WriteBack {
                 n < 0 || m < 0 || (status == 0 && d != ((jobs.get(id).flags() & 16) == 0
                     ? 0 : jobs.get(id).instructions().size())) ||
                 n * 12L + m * 16L + d * 4L > data.remaining() ||
-                (status != 0 && ((status != 1 && status != 2) || n != 0 || m != 0 || d != 0))) {
+                (status != 0 && ((status < 1 || status > 3) || n != 0 || m != 0 || d != 0))) {
                 throw new IOException("Invalid function result");
             }
             Snapshot.Job job = jobs.get(id);

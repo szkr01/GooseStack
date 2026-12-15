@@ -4,7 +4,6 @@ import java.io.IOException;
 import java.util.*;
 
 import ghidra.app.cmd.function.NewFunctionStackAnalysisCmd;
-import ghidra.app.plugin.core.function.StackVariableAnalyzer;
 import ghidra.app.services.*;
 import ghidra.app.util.importer.MessageLog;
 import ghidra.framework.options.Options;
@@ -59,37 +58,32 @@ public final class GooseStackAnalyzer extends AbstractAnalyzer {
     @Override
     public boolean added(Program program, AddressSetView set, TaskMonitor monitor, MessageLog log)
             throws CancelledException {
+        try (var session = new NativeBatch.Session()) {
+            return analyze(program, set, monitor, log, session);
+        }
+    }
+
+    private boolean analyze(Program program, AddressSetView set, TaskMonitor monitor, MessageLog log,
+            NativeBatch.Session session) throws CancelledException {
         last = new Statistics(0, 0, 0, Map.of());
         monitor.checkCancelled();
-        // Inline callees are analyzed in the caller's context. The stock analyzer
-        // can write to other functions during that pass, so its scheduling order
-        // matters and function-local snapshots cannot safely be mixed with it.
-        for (Function f : program.getFunctionManager().getFunctions(true)) {
-            monitor.checkCancelled();
-            if (f.isInline()) {
-                var stock = new StackVariableAnalyzer();
-                stock.optionsChanged(program.getOptions(Program.ANALYSIS_PROPERTIES)
-                    .getOptions(getName()), program);
-                int count = 0;
-                var selected = program.getFunctionManager().getFunctionsOverlapping(set);
-                while (selected.hasNext()) {
-                    monitor.checkCancelled();
-                    selected.next();
-                    count++;
-                }
-                boolean ok = stock.added(program, set, monitor, log);
-                monitor.checkCancelled();
-                last = new Statistics(0, 0, 0, Map.of("inline dependency", count));
-                Msg.info(this, "Standard stack analysis used for " + last.fallback());
-                return ok;
-            }
-        }
         var snapshot = new Snapshot(program, locals, params);
-        var functions = program.getFunctionManager().getFunctionsOverlapping(set);
+        Iterator<Function> functions = program.getFunctionManager().getFunctionsOverlapping(set);
+        if (snapshot.hasInlineFunctions()) {
+            // A caller can create references in an inline callee's body. Re-read
+            // the database at inline boundaries in the stock single-worker order.
+            Set<Address> locations = new HashSet<>();
+            while (functions.hasNext()) {
+                monitor.checkCancelled();
+                locations.add(functions.next().getEntryPoint());
+            }
+            functions = locations.stream().map(program.getFunctionManager()::getFunctionAt).iterator();
+        }
         monitor.initialize(program.getFunctionManager().getFunctionCount());
         Map<String, Integer> fallback = new TreeMap<>();
         int completed = 0, skipped = 0, batches = 0;
-        while (functions.hasNext()) {
+        Function deferred = null;
+        while (deferred != null || functions.hasNext()) {
             monitor.checkCancelled();
             monitor.setMessage("GooseStack: collecting P-code");
             List<Snapshot.Job> jobs = new ArrayList<>();
@@ -99,9 +93,10 @@ public final class GooseStackAnalyzer extends AbstractAnalyzer {
             packet.put(workers);
             packet.put(0);
             while (jobs.size() + compatibility.size() < 1024 &&
-                    packet.size() < Packet.MAX_BYTES / 8 && functions.hasNext()) {
+                    packet.size() < Packet.MAX_BYTES / 8 && (deferred != null || functions.hasNext())) {
                 monitor.checkCancelled();
-                Function f = functions.next();
+                Function f = deferred != null ? deferred : functions.next();
+                deferred = null;
                 Variable[] stack = f.getVariables(VariableFilter.STACK_VARIABLE_FILTER);
                 if (f.isThunk() || hasReferences(program, stack)) {
                     skipped++;
@@ -110,13 +105,29 @@ public final class GooseStackAnalyzer extends AbstractAnalyzer {
                 int pos = packet.size();
                 try {
                     packet.put(0);
-                    jobs.add(snapshot.write(packet, f, stack, monitor));
+                    Snapshot.Job job = snapshot.write(packet, f, stack, monitor);
+                    if (job.inlineScope() && !jobs.isEmpty()) {
+                        packet.truncate(pos);
+                        deferred = f;
+                        break;
+                    }
+                    jobs.add(job);
                     packet.set(pos, packet.size() - pos - 1);
+                    if (job.inlineScope()) {
+                        break;
+                    }
                 }
                 catch (Snapshot.Unsupported e) {
                     packet.truncate(pos);
+                    if (snapshot.hasInlineFunctions() && !jobs.isEmpty()) {
+                        deferred = f;
+                        break;
+                    }
                     compatibility.add(f);
                     fallback.merge(e.getMessage(), 1, Integer::sum);
+                    if (snapshot.hasInlineFunctions()) {
+                        break;
+                    }
                 }
             }
             if (!jobs.isEmpty()) {
@@ -124,13 +135,18 @@ public final class GooseStackAnalyzer extends AbstractAnalyzer {
                 monitor.setMessage("GooseStack: analyzing " + jobs.size() + " functions");
                 WriteBack.Result[] results;
                 try {
-                    results = WriteBack.decode(NativeBatch.run(packet, monitor), jobs);
+                    results = WriteBack.decode(session.run(packet, monitor), jobs);
                 }
                 catch (IOException e) {
                     log.appendMsg(getName(), e.toString());
                     // AutoAnalysisManager ignores a false return value from an analyzer.
                     // Raise the error so a broken package cannot look like a successful run.
                     throw new IllegalStateException("Native batch failed. Check the GooseStack installation.", e);
+                }
+                for (var result : results) {
+                    if (result.status() == 3) {
+                        throw new IllegalStateException("GooseStack could not traverse nested inline calls safely");
+                    }
                 }
                 batches++;
                 monitor.checkCancelled();

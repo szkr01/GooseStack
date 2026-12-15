@@ -103,7 +103,11 @@ public final class CompareStack {
                 "83ec10ffd08944240883c410c3",
                 "83ec10894c24048b44240483c410c3",
                 // The same imported function as sample6, via a register-based table lookup.
-                "b91040000083ec106a07ff118944240883c410c3"
+                "b91040000083ec106a07ff118944240883c410c3",
+                // sample10 -> sample3 -> sample4; mark the last two inline below.
+                "83ec10e8f8f8ffff8944240883c410c3",
+                // sample11 calls the inlined sample4 through a known register value.
+                "b80014000083ec10ffd08944240883c410c3"
             });
             fixtures(ProgramBuilder._AARCH64, null, workers, new String[] {
                 "ff8300d1e00b00f9e10b40f9ff830091c0035fd6",
@@ -131,7 +135,8 @@ public final class CompareStack {
             GhidraScriptUtil.acquireBundleHostReference();
             try {
                 benchmark(new File(args[1]), Integer.parseInt(args[2]), workers,
-                    Integer.parseInt(args[4]), Boolean.parseBoolean(args[5]));
+                    Integer.parseInt(args[4]), Boolean.parseBoolean(args[5]),
+                    args.length > 6 && !args[6].isBlank() ? Set.of(args[6].split(",")) : Set.of());
             }
             finally {
                 GhidraScriptUtil.releaseBundleHostReference();
@@ -242,7 +247,7 @@ public final class CompareStack {
                 }
             }
             if (language.equals(ProgramBuilder._X86)) {
-                inlineComparison(p);
+                inlineComparison(p, workers);
             }
         }
         finally {
@@ -250,37 +255,53 @@ public final class CompareStack {
         }
     }
 
-    private static void inlineComparison(Program p) throws Exception {
-        int setup = p.startTransaction("inline callee");
+    private static void inlineComparison(Program p, int workers) throws Exception {
+        var space = p.getAddressFactory().getDefaultAddressSpace();
+        int setup = p.startTransaction("inline callees");
         try {
-            // sample3 calls sample4. Writes can occur in either function's body.
-            p.getFunctionManager().getFunctionAt(
-                p.getAddressFactory().getDefaultAddressSpace().getAddress(0x1400)).setInline(true);
+            for (int offset : List.of(0x1300, 0x1400)) {
+                p.getFunctionManager().getFunctionAt(space.getAddress(offset)).setInline(true);
+            }
         }
         finally {
             p.endTransaction(setup, true);
         }
-        List<String> expected = null;
-        for (Analyzer analyzer : List.of(new StackVariableAnalyzer(), new GooseStackAnalyzer())) {
-            int tx = p.startTransaction("inline comparison");
-            try {
-                // A single worker gives the stock analyzer a reproducible write order.
-                run(p, analyzer, 1, 3, p.getMemory());
-                if (expected == null) {
-                    expected = snapshot(p);
+        // Whole selection exercises write ordering; isolated callers show that
+        // inlining can update a callee that was not selected as an analysis root.
+        for (AddressSetView selection : List.of(p.getMemory(), new AddressSet(space.getAddress(0x1a00)),
+                new AddressSet(space.getAddress(0x1b00)))) {
+            for (int flags = 0; flags < 4; flags++) {
+                List<String> expected = null;
+                for (Analyzer analyzer : List.of(new StackVariableAnalyzer(), new GooseStackAnalyzer())) {
+                    int tx = p.startTransaction("inline comparison");
+                    try {
+                        // Stock's concurrent modifications can race. Compare with
+                        // its single-worker order, regardless of Goose's workers.
+                        run(p, analyzer, analyzer instanceof GooseStackAnalyzer ? workers : 1,
+                            flags, selection);
+                        if (expected == null) {
+                            expected = snapshot(p);
+                            require(expected.stream().anyMatch(s -> s.startsWith("R 00001400 ")),
+                                "Inline fixture did not produce a callee reference");
+                        }
+                        else {
+                            check(expected, snapshot(p));
+                            var stats = ((GooseStackAnalyzer) analyzer).statistics();
+                            require(stats.nativeFunctions() > 0 && stats.fallback().isEmpty(),
+                                "Inline analysis did not use Goose for all eligible functions: " + stats);
+                            if (selection == p.getMemory()) {
+                                require(stats.batches() < stats.nativeFunctions(),
+                                    "Unrelated functions were not batched: " + stats);
+                            }
+                        }
+                    }
+                    finally {
+                        p.endTransaction(tx, false);
+                    }
                 }
-                else {
-                    check(expected, snapshot(p));
-                    var stats = ((GooseStackAnalyzer) analyzer).statistics();
-                    require(stats.nativeFunctions() == 0 && stats.fallback().containsKey("inline dependency"),
-                        "Inline callees were analyzed as independent functions");
-                }
-            }
-            finally {
-                p.endTransaction(tx, false);
             }
         }
-        System.out.println("PASS inline write ordering");
+        System.out.println("PASS native nested and indirect inline analysis, selection and write ordering");
     }
 
     private static byte[] reply(int... fields) {
@@ -493,14 +514,15 @@ public final class CompareStack {
         require(compared > 0 && differences == 0, "stack depth mismatch");
     }
 
-    private static void benchmark(File binary, int rounds, int workers, int flags, boolean trace)
+    private static void benchmark(File binary, int rounds, int workers, int flags, boolean trace,
+            Set<String> inline)
             throws Exception {
         require(binary.isFile() && rounds > 0, "Expected binary and positive trial count");
         Object consumer = new Object();
         try (var loaded = ProgramLoader.builder().source(binary).load()) {
             Program p = loaded.getPrimaryDomainObject(consumer);
             try {
-                benchmark(p, rounds, workers, flags, trace);
+                benchmark(p, rounds, workers, flags, trace, inline);
             }
             finally {
                 p.release(consumer);
@@ -508,7 +530,8 @@ public final class CompareStack {
         }
     }
 
-    private static void benchmark(Program p, int rounds, int workers, int flags, boolean trace)
+    private static void benchmark(Program p, int rounds, int workers, int flags, boolean trace,
+            Set<String> inline)
             throws Exception {
         int setup = p.startTransaction("prepare");
         try {
@@ -518,6 +541,16 @@ public final class CompareStack {
             options.setBoolean("Stack", false);
             options.setBoolean("GooseStack", false);
             GhidraProject.analyze(p);
+            Set<String> found = new HashSet<>();
+            if (!inline.isEmpty()) {
+                for (Function f : p.getFunctionManager().getFunctions(true)) {
+                    if (inline.contains(f.getName())) {
+                        f.setInline(true);
+                        found.add(f.getName());
+                    }
+                }
+                require(found.equals(inline), "Inline functions not found: " + inline + " (found " + found + ")");
+            }
         }
         finally {
             p.endTransaction(setup, true);
@@ -539,7 +572,8 @@ public final class CompareStack {
                 for (int j = 0; j < 2; j++) {
                     int index = (round + j) % 2;
                     Analyzer analyzer = analyzers[index];
-                    long elapsed = run(p, analyzer, workers, flags, p.getMemory());
+                    int threads = !inline.isEmpty() && analyzer instanceof StackVariableAnalyzer ? 1 : workers;
+                    long elapsed = run(p, analyzer, threads, flags, p.getMemory());
                     if (round != 0) {
                         times[index][round - 1] = elapsed;
                     }

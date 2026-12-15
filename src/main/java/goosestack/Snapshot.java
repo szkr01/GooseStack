@@ -27,7 +27,8 @@ final class Snapshot {
         }
     }
 
-    record Job(Function function, List<Instruction> instructions, List<Variable> existing, int flags) {}
+    record Job(Function function, List<Instruction> instructions, List<Variable> existing, int flags,
+            boolean inlineScope) {}
 
     private final Program program;
     private final Register sp;
@@ -42,6 +43,8 @@ final class Snapshot {
     private final Map<Address, Integer> pages = new HashMap<>();
     private final Map<Integer, Varnode> memoryInputs = new LinkedHashMap<>();
     private final Set<Long> pointers = new LinkedHashSet<>();
+    private final List<Function> inlineFunctions;
+    private final Map<Address, Integer> inlineEntries = new HashMap<>();
     private boolean loadsPointers;
 
     Snapshot(Program program, boolean locals, boolean params) {
@@ -58,6 +61,12 @@ final class Snapshot {
         flags = (locals ? 1 : 0) | (params ? 2 : 0) | (program.getLanguage().isBigEndian() ? 8 : 0)
             | (traceDepths ? 16 : 0);
         context = program.getProgramContext().getRegistersWithValues();
+        inlineFunctions = new ArrayList<>();
+        for (Function f : program.getFunctionManager().getFunctions(true)) {
+            if (f.isInline()) {
+                inlineFunctions.add(f);
+            }
+        }
         Address low = program.getMemory().getMinAddress();
         Address high = program.getMemory().getMaxAddress();
         var space = program.getAddressFactory().getDefaultAddressSpace();
@@ -184,9 +193,52 @@ final class Snapshot {
         out.put(0);
     }
 
+    boolean hasInlineFunctions() {
+        return !inlineFunctions.isEmpty();
+    }
+
+    private List<Function> collectBodies(Function root, TaskMonitor monitor) throws CancelledException {
+        List<Function> bodies = new ArrayList<>();
+        bodies.add(root);
+        if (!hasInlineFunctions()) {
+            return bodies;
+        }
+        Set<Function> seen = new HashSet<>(bodies);
+        var manager = program.getFunctionManager();
+        for (int i = 0; i < bodies.size(); i++) {
+            int checked = 0;
+            for (Instruction ins : program.getListing().getInstructions(bodies.get(i).getBody(), true)) {
+                if ((checked++ & 255) == 0) {
+                    monitor.checkCancelled();
+                }
+                if (!ins.getFlowType().isCall()) {
+                    continue;
+                }
+                for (PcodeOp op : expandCallFixup(ins, ins.getPcode(true))) {
+                    if (op.getOpcode() == PcodeOp.CALLIND) {
+                        // A computed address can resolve without a listing reference.
+                        for (Function callee : inlineFunctions) {
+                            if (seen.add(callee)) {
+                                bodies.add(callee);
+                            }
+                        }
+                    }
+                    else if (op.getOpcode() == PcodeOp.CALL) {
+                        Function callee = manager.getFunctionAt(op.getInput(0).getAddress());
+                        if (callee != null && callee.isInline() && seen.add(callee)) {
+                            bodies.add(callee);
+                        }
+                    }
+                }
+            }
+        }
+        return bodies;
+    }
+
     Job write(Packet out, Function f, Variable[] stack, TaskMonitor monitor)
             throws CancelledException {
         pages.clear();
+        inlineEntries.clear();
         memoryInputs.clear();
         pointers.clear();
         loadsPointers = false;
@@ -196,31 +248,45 @@ final class Snapshot {
         }
         List<Instruction> code = new ArrayList<>();
         Map<Address, Integer> indices = new HashMap<>();
-        int previous = 0, repeated = 0;
+        List<Function> bodies = collectBodies(f, monitor);
+        List<Integer> starts = new ArrayList<>(bodies.size());
+        boolean inlineScope = f.isInline() || bodies.size() != 1;
         boolean checkRuns = false, hasDelay = false;
-        for (Instruction ins : program.getListing().getInstructions(f.getBody(), true)) {
-            if ((code.size() & 255) == 0) {
-                monitor.checkCancelled();
+        for (Function body : bodies) {
+            monitor.checkCancelled();
+            starts.add(code.size());
+            int previous = 0, repeated = 0;
+            for (Instruction ins : program.getListing().getInstructions(body.getBody(), true)) {
+                if ((code.size() & 255) == 0) {
+                    monitor.checkCancelled();
+                }
+                if (code.size() == MAX_INSTRUCTIONS) {
+                    throw new Unsupported("instruction limit");
+                }
+                hasDelay |= ins.getPrototype().hasDelaySlots();
+                int prototype = ins.getPrototype().hashCode();
+                repeated = previous == prototype ? repeated + 1 : 1;
+                previous = prototype;
+                // Only potential long runs need byte hashes. Explicit fallthrough
+                // overrides can put non-adjacent instructions on the same path.
+                checkRuns |= repeated >= 102 || ins.isFallThroughOverridden();
+                indices.put(ins.getMinAddress(), code.size());
+                code.add(ins);
             }
-            if (code.size() == MAX_INSTRUCTIONS) {
-                throw new Unsupported("instruction limit");
+            if (body.isInline()) {
+                Integer target = indices.get(body.getEntryPoint());
+                if (target != null) {
+                    inlineEntries.put(body.getEntryPoint(), target);
+                }
             }
-            hasDelay |= ins.getPrototype().hasDelaySlots();
-            int prototype = ins.getPrototype().hashCode();
-            repeated = previous == prototype ? repeated + 1 : 1;
-            previous = prototype;
-            // Only potential long runs need byte hashes. Explicit fallthrough overrides
-            // can put non-adjacent instructions on the same path.
-            checkRuns |= repeated >= 102 || ins.isFallThroughOverridden();
-            indices.put(ins.getMinAddress(), code.size());
-            code.add(ins);
         }
         Integer entry = indices.get(f.getEntryPoint());
         if (entry == null) {
             throw new Unsupported("missing entry");
         }
         StackFrame frame = f.getStackFrame();
-        int jobFlags = flags | (frame.growsNegative() ? 4 : 0) | (checkRuns ? 32 : 0) | (hasDelay ? 64 : 0);
+        int jobFlags = flags | (frame.growsNegative() ? 4 : 0) | (checkRuns ? 32 : 0) |
+            (hasDelay ? 64 : 0) | (inlineScope ? 128 : 0);
         out.put(jobFlags);
         out.put(register(sp));
         out.put(frame.getParameterOffset());
@@ -253,7 +319,14 @@ final class Snapshot {
             }
         }
         out.set(count, (out.size() - count - 1) / 3);
+        int region = 0;
         for (int i = 0; i < code.size(); i++) {
+            while (region + 1 < starts.size() && starts.get(region + 1) == i) {
+                region++;
+            }
+            if (inlineScope) {
+                out.put(region);
+            }
             if ((i & 127) == 0) {
                 monitor.checkCancelled();
             }
@@ -306,6 +379,11 @@ final class Snapshot {
         int table = out.size();
         out.put(0);
         int targets = 0;
+        for (Address address : inlineEntries.keySet()) {
+            if (address.getAddressSpace().equals(f.getEntryPoint().getAddressSpace())) {
+                pointers.add(address.getOffset());
+            }
+        }
         for (long value : pointers) {
             Address addr = f.getEntryPoint().getNewTruncatedAddress(value, true);
             if (!program.getMemory().contains(addr)) {
@@ -319,7 +397,7 @@ final class Snapshot {
             }
         }
         out.set(table, targets);
-        return new Job(f, code, existing, jobFlags);
+        return new Job(f, code, existing, jobFlags, inlineScope);
     }
 
     static boolean inRange(int offset) {
@@ -535,8 +613,13 @@ final class Snapshot {
     }
 
     private void convention(Packet out, Function target, boolean clobber) {
-        if (target != null && target.isInline()) {
-            throw new Unsupported("inline call");
+        if (target != null && target.isInline() && target.getCallFixup() == null) {
+            // Fixed-size record: kind 2 identifies an inline entry, not a purge.
+            out.put(inlineEntries.getOrDefault(target.getEntryPoint(), -1));
+            out.put(2);
+            out.put(0);
+            out.put(0);
+            return;
         }
         if (target != null && target.getCallFixup() != null) {
             throw new Unsupported("unexpanded call fixup");

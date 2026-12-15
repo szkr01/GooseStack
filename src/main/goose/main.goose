@@ -2,7 +2,12 @@ import os;
 import flow;
 
 extern fn stack_binary_stdio();
-let MAGIC = 0x33535347;
+extern fn stack_read_frame_size() -> i32;
+extern fn stack_read_frame(data: u8[:]) -> bool;
+extern fn stack_write_frame_size(size: i32) -> bool;
+
+let MAGIC = 0x35535347;
+let MAX_PACKET = 33554432;
 struct Job { id: i32, words: i32[] }
 struct Reply { words: i32[] }
 
@@ -16,11 +21,7 @@ thread_fn worker() {
     }
 }
 
-fn main() {
-    stack_binary_stdio();
-    var bytes: u8[>..] = [];
-    read_stdin(bytes);
-    if bytes.len < 12 || bytes.len > 33554432 || bytes.len % 4 != 0 { abort("bad packet length"); }
+fn run_frame(bytes: const u8[:]) {
     var words: i32[>..] = [];
     for i in bytes.len / 4 {
         let p = i * 4;
@@ -66,6 +67,23 @@ fn main() {
         }
         for id in ids { thread_wait(id); }
     }
-    write_stdout(bytes_of(out));
+    let reply = bytes_of(out);
+    if reply.len > MAX_PACKET || !stack_write_frame_size(reply.len as i32) {
+        abort("unable to send reply");
+    }
+    write_stdout(reply);
     flush_stdout();
+}
+
+fn main() {
+    stack_binary_stdio();
+    var bytes: u8[>..] = [];
+    loop {
+        let size = stack_read_frame_size();
+        if size == -1 { break; }
+        if size < 12 || size > MAX_PACKET || size % 4 != 0 { abort("bad packet length"); }
+        bytes.resize(size, 0);
+        if !stack_read_frame(bytes) { abort("truncated packet"); }
+        run_frame(bytes);
+    }
 }

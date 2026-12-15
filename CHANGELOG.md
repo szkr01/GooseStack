@@ -16,7 +16,9 @@
 ### Changed
 
 - Limit each distribution to the extension payload and omit local compiler paths from native diagnostics.
-- Report unsupported functions and use stock analysis for dependencies involving inline functions.
+- Analyze nested and indirect inline calls natively while preserving the stock write order.
+- Reuse one native process across batches within each analysis pass.
+- Report any functions that still require stock analysis.
 
 ### Fixed
 

@@ -38,9 +38,9 @@ To switch back, turn GooseStack off and Stack on. Changing analyzers does not un
 
 ## Compatibility
 
-Java collects function P-code, control flow, memory and calling conventions in batches. The native process analyzes functions in parallel without accessing the program database. Java validates each reply before applying it, and observes cancellation between function updates.
+Java collects function P-code, control flow, memory and calling conventions in batches. A native process stays open across batches within one analysis pass and analyzes independent functions in parallel without accessing the program database. Java validates each reply before applying it, and observes cancellation between function updates.
 
-Like Stack, GooseStack skips thunks and functions whose stack variables already have references. Unsupported functions (for example, nonstandard delay slots, overlays, unresolved memory inputs or size limits) use Ghidra's stack command. If the program contains an inline function, the entire selection uses the stock analyzer because caller analysis can update callee references. The analysis log reports these compatibility paths. Native process errors and invalid replies are failures, not reasons to silently switch engines.
+Like Stack, GooseStack skips thunks and functions whose stack variables already have references. Unsupported functions (for example, nonstandard delay slots, overlays, unresolved memory inputs or size limits) use Ghidra's stack command. GooseStack walks nested inline callees in the caller's context. It commits results in the stock single-worker order at inline boundaries, because caller analysis can update references in a callee that was not selected. Unrelated functions still run in parallel. The analysis log reports these compatibility paths. Native process errors and invalid replies are failures, not reasons to silently switch engines.
 
 ## Verify and benchmark
 
@@ -50,8 +50,9 @@ gradle compareStack -Pworkload -Pdepths -Prounds=7 -Pworkers=2
 gradle compareStack -Pbinary=/path/to/binary -Pflags=1 -Pdepths -Prounds=7 -Pworkers=2
 ```
 
-- `check` tests the packaged extension on x86, x86-64, ARM, AArch64, MIPS and PowerPC fixtures with all four variable-creation settings. It also exercises cancellation and malformed replies.
+- `check` tests the packaged extension on x86, x86-64, ARM, AArch64, MIPS and PowerPC fixtures with all four variable-creation settings. It also exercises cancellation, malformed replies and nested and indirect inline calls.
 - `-Pworkload` builds a synthetic 1,201-function DLL or shared object. Use `-Pbinary` instead for your own file. `-Pflags` selects references only (0), locals (1), parameters (2) or both (3).
+- To test inline analysis on a real binary, use `-Pinline=function1,function2`. The stock pass then uses a single worker for reproducible write ordering.
 - Each trial runs both analyzers on the same program, rolling back the database after each pass. The comparison checks references, variables, frame metadata and stack-depth overrides. `-Pdepths` also compares instruction-level stack depths and reports skipped functions.
 - Timings cover the analyzer pass, not import or total auto analysis. The harness discards a warm-up pair, alternates execution order and reports medians. Native process startup can outweigh the savings on small inputs.
 

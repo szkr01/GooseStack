@@ -2,15 +2,16 @@ import frame;
 
 // A saved path owns a checkpoint in the undo log. Depth-first evaluation makes
 // restoration LIFO, so branches do not copy full register files or memory maps.
-struct Flow { source: i32, pc: i32, resume: i64, epoch: i32, mark: i64, extra: i32 }
+struct Scope { region: i32, invocation: i32, depth: i32 }
+struct Flow { source: i32, pc: i32, resume: i64, epoch: i32, mark: i64, extra: i32, scope: Scope }
 
-fn fork(pending: Flow[>..<]&, mem: Memory&, source: i32, pc: i32, resume: i64, extra: i32) {
+fn fork(pending: Flow[>..<]&, mem: Memory&, source: i32, pc: i32, resume: i64, extra: i32, scope: Scope) {
     if pc < 0 { return; }
-    pending.push(Flow { source, pc, resume, mem.epoch, mem.trail.len, extra });
+    pending.push(Flow { source, pc, resume, mem.epoch, mem.trail.len, extra, scope });
     mem.saving = true;
 }
 
-fn call(mem: Memory&, sp: i32, words: const i32[:], op: Op) {
+fn call(mem: Memory&, sp: i32, words: const i32[:], op: Op) -> i32 {
     let callee = read(mem, op.a);
     var at = op.data + 2;
     if callee.kind == CALLEE { at = callee.bits as i64; }
@@ -19,6 +20,7 @@ fn call(mem: Memory&, sp: i32, words: const i32[:], op: Op) {
         if found { at = found; }
     }
     let data = words[at..];
+    if data[1] == 2 { return data[0]; }
     let shift = data[0];
     let fixed = data[1] != 0;
     let purge = data[2];
@@ -29,7 +31,7 @@ fn call(mem: Memory&, sp: i32, words: const i32[:], op: Op) {
     // variable extrapop. An explicit depth change can resolve an unknown purge.
     if !fixed && purge == unknown && override == unknown {
         if words[op.data + 1] != 1 { write(mem, sp, Value { .. }); }
-        return;
+        return -1;
     }
     var delta: i64 = shift;
     if !fixed {
@@ -41,6 +43,7 @@ fn call(mem: Memory&, sp: i32, words: const i32[:], op: Op) {
         v.bits = (v.bits + delta as! u64) & mask(width(sp));
         write(mem, sp, v);
     }
+    return -1;
 }
 
 fn access(mem: Memory&, frame: Frame&, words: const i32[:], code: Instruction[:], pc: i32, op: Op) {
@@ -108,30 +111,43 @@ fn excessive(run: Run&, ins: Instruction) -> bool {
     return run.count > 100;
 }
 
+struct WalkBudget { inline_limit: bool = false }
+
 fn walk(words: const i32[:], code: Instruction[:], ops: Op[:], entry: i32, sp: i32,
-        mem: Memory&, frame: Frame&, depths: i32[:]) -> bool {
+        mem: Memory&, frame: Frame&, depths: i32[:], budget: WalkBudget&) -> bool {
+    // Each inline invocation has its own visited set and edge history. Use a
+    // shared work stack so a large call graph does not consume the host stack.
+    var invocation: i32 = 0;
+    var epoch: i32 = 0;
+    var fuel = 10000 + ops.len * 64;
+    var inlineVisits = dictionary<i64, bool> {};
     var visited: bool[>..] = [];
     visited.resize(code.len, false);
     var edges = dictionary<i64, bool> {};
     var pending: Flow[>..<] = [];
-    fork(pending, mem, -1, entry, -1, -1);
-    var epoch: i32 = 0;
-    var fuel = 10000 + ops.len * 64;
+    fork(pending, mem, -1, entry, -1, -1, Scope { code[entry].region, 0, 0 });
     while pending.len > 0 {
         let flow = pending.pop();
         restore(mem, flow.mark);
         mem.saving = pending.len != 0;
         var pc = flow.pc;
-        let edge = (pc as i64 << 32) + flow.source + 1;
+        let scope = flow.scope;
+        if code[pc].region != scope.region { continue; }
+        let edge = (scope.invocation as i64 << 34) + (pc as i64 << 17) + flow.source + 1;
         if !edges.insert(edge, true) { continue; }
         var extra = flow.extra;
-        if visited[pc] && extra < 0 { extra = 0; }
+        let isInline = scope.invocation != 0;
+        let traceKey: i64 = scope.invocation as i64 << 32;
+        if (if isInline { inlineVisits.contains(traceKey + pc) } else { visited[pc] }) && extra < 0 {
+            extra = 0;
+        }
         var first = true;
         var run = Run {};
-        while pc >= 0 {
+        while pc >= 0 && code[pc].region == scope.region {
             let ins = code[pc];
             if (frame.flags & 32) != 0 && excessive(run, ins) { break; }
-            if !visited[pc] { extra = -1; }
+            let prior = if isInline { inlineVisits.contains(traceKey + pc) } else { visited[pc] };
+            if !prior { extra = -1; }
             epoch++;
             var at = ins.first;
             mem.epoch = epoch;
@@ -165,20 +181,35 @@ fn walk(words: const i32[:], code: Instruction[:], ops: Op[:], entry: i32, sp: i
                         }
                         let target = min(ins.end, at - 1 + op.dest);
                         if op.code == 5 {
-                            fork(pending, mem, pc, pc, if taken { at } else { target }, extra);
+                            fork(pending, mem, pc, pc, if taken { at } else { target }, extra, scope);
                         }
                         if taken { at = target; }
                     } else {
-                        if taken && op.code == 5 { fork(pending, mem, pc, pc, at, extra); }
-                        fork(pending, mem, pc, op.dest, -1, extra);
+                        if taken && op.code == 5 { fork(pending, mem, pc, pc, at, extra, scope); }
+                        fork(pending, mem, pc, op.dest, -1, extra, scope);
                         if taken { next = -1; break; }
                     }
                 } else if op.code == 6 {
                     for i in words[op.data] {
-                        fork(pending, mem, pc, words[op.data + 1 + i], -1, extra);
+                        fork(pending, mem, pc, words[op.data + 1 + i], -1, extra, scope);
                     }
                 } else if op.code == 7 || op.code == 8 {
-                    call(mem, sp, words, op);
+                    let target = call(mem, sp, words, op);
+                    if target >= 0 {
+                        if scope.depth >= 64 {
+                            budget.inline_limit = true;
+                            return false;
+                        }
+                        // Inline traces share the root's slot builder and reference
+                        // order, but their register and RAM writes are path-local.
+                        invocation++;
+                        fork(pending, mem, pc, target, -1, -1,
+                            Scope { code[target].region, invocation, scope.depth + 1 });
+                        // The stock continuation resumes at the callee's entry,
+                        // outside the caller's restricted function body.
+                        next = -1;
+                        break;
+                    }
                 } else if op.dest != 0 {
                     let a = read(mem, op.a);
                     let b = read(mem, op.b);
@@ -192,12 +223,17 @@ fn walk(words: const i32[:], code: Instruction[:], ops: Op[:], entry: i32, sp: i
                 if v.kind == STACK { record(frame, pc, 0, v.bits, ins.access, words[ins.operands]); }
             }
             // Match SymbolicPropogator's short follow-through on re-entered paths.
-            if visited[pc] && !first {
+            if prior && !first {
                 extra++;
                 if extra >= 16 || (ins.flags & 2) != 0 { break; }
             }
-            visited[pc] = true;
-            if ins.delayed >= 0 { visited[ins.delayed] = true; }
+            if isInline {
+                inlineVisits.insert(traceKey + pc, true);
+                if ins.delayed >= 0 { inlineVisits.insert(traceKey + ins.delayed, true); }
+            } else {
+                visited[pc] = true;
+                if ins.delayed >= 0 { visited[ins.delayed] = true; }
+            }
             first = false;
             pc = next;
         }
@@ -267,8 +303,9 @@ fn analyze(words: const i32[:], result: i32[>..]&) {
     // Isolate the reader's borrowed slice from the mutable state passed to walk.
     var payload: i32[>..] = [];
     payload.append(words);
-    if !walk(payload, code, ops, entry, sp, mem, frame, depths) {
-        result.append([if mem.missing_ram { 2 } else { 1 }, 0, 0, 0]);
+    var budget = WalkBudget {};
+    if !walk(payload, code, ops, entry, sp, mem, frame, depths, budget) {
+        result.append([if budget.inline_limit { 3 } else if mem.missing_ram { 2 } else { 1 }, 0, 0, 0]);
         return;
     }
     result.append([0, refs.len as i32, slots.len as i32, depths.len as i32]);
