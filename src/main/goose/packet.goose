@@ -86,6 +86,7 @@ fn instructions(r: Reader&, n: i32, flags: i32, code: Instruction[>..]&, ops: Op
                     r.at += targets;
                 },
                 7..9 => {
+                    op.dest = if (tag & 512) != 0 { r.word() } else { -1 };
                     if kind == 8 { op.a = r.input(); }
                     op.data = r.at;
                     r.at += 5;

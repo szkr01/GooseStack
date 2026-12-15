@@ -139,7 +139,13 @@ public final class CompareStack {
             });
             fixtures(ProgramBuilder._PPC_64, null, workers, new String[] {
                 "4e800020",
-                "9421ffe0384100084bfffef9e841002890620000382100204e800020"
+                "9421ffe0384100084bfffef9e841002890620000382100204e800020",
+                // The same ABI payload after known and unknown computed calls.
+                "9421ffe0398010007d8903a64e800421e8410028382100204e800020",
+                "9421ffe07d8903a64e800421e8410028382100204e800020",
+                // A target with a calling convention that has no return injection.
+                "9421ffe0398014007d8903a64e800421e8410028382100204e800020",
+                "4e800020"
             });
         }
         else {
@@ -193,6 +199,9 @@ public final class CompareStack {
                 if (language.equals(ProgramBuilder._X64) && i == 9) {
                     p.getReferenceManager().addStackReference(start, 0, -32, RefType.WRITE,
                         SourceType.USER_DEFINED);
+                }
+                if (language.equals(ProgramBuilder._PPC_64) && i == 4) {
+                    f.setCallingConvention("__thiscall");
                 }
                 if (language.equals(ProgramBuilder._X86) && i == 4) {
                     f.setStackPurgeSize(4);

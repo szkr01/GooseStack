@@ -495,7 +495,8 @@ final class Snapshot {
             int type = op.getOpcode();
             boolean injected = expanded.inserted().contains(op);
             var resume = expanded.resumes().get(op);
-            out.put(type | (injected ? 128 : 0) | (resume != null ? 256 : 0));
+            Integer returnEnd = expanded.returnEnds().get(op);
+            out.put(type | (injected ? 128 : 0) | (resume != null ? 256 : 0) | (returnEnd != null ? 512 : 0));
             switch (type) {
                 case PcodeOp.BRANCH, PcodeOp.CBRANCH -> {
                     Varnode dest = op.getInput(0);
@@ -521,7 +522,12 @@ final class Snapshot {
                     }
                     out.set(at, out.size() - at - 1);
                 }
-                case PcodeOp.CALL, PcodeOp.CALLIND -> call(out, op, ins, fall);
+                case PcodeOp.CALL, PcodeOp.CALLIND -> {
+                    if (returnEnd != null) {
+                        out.put(returnEnd);
+                    }
+                    call(out, op, ins, fall);
+                }
                 case PcodeOp.LOAD, PcodeOp.STORE -> {
                     if ((int) op.getInput(0).getOffset() !=
                             program.getAddressFactory().getDefaultAddressSpace().getSpaceID()) {
@@ -573,11 +579,12 @@ final class Snapshot {
         if (model == null) {
             model = defaultModel;
         }
-        if (!resolvedSite && injection.returnPayload(model) != null) {
-            throw new Unsupported("indirect call mechanism injection");
+        if (!resolvedSite && injection.returnPayload(model) != null && !injection.handlesIndirectReturn(model)) {
+            throw new Unsupported("target-dependent call mechanism injection");
         }
         out.put(model.getStackshift());
-        out.put(model.getExtrapop() == PrototypeModel.UNKNOWN_EXTRAPOP ? 0 : 1);
+        out.put((model.getExtrapop() == PrototypeModel.UNKNOWN_EXTRAPOP ? 0 : 1) |
+            (injection.usesIndirectReturn(model) ? 4 : 0));
         out.put(target != null && target.isStackPurgeSizeValid() ? target.getStackPurgeSize() :
             Function.UNKNOWN_STACK_DEPTH_CHANGE);
         int at = out.size();

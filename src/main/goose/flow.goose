@@ -11,7 +11,9 @@ fn fork(pending: Flow[>..<]&, mem: Memory&, source: i32, pc: i32, resume: i64, e
     mem.saving = true;
 }
 
-fn call(mem: Memory&, sp: i32, words: const i32[:], op: Op) -> i32 {
+struct CallResult { inline_entry: i32 = -1, inject_return: bool = false }
+
+fn call(mem: Memory&, sp: i32, words: const i32[:], op: Op) -> CallResult {
     let callee = read(mem, op.a);
     var at = op.data + 2;
     if callee.kind == CALLEE { at = callee.bits as i64; }
@@ -20,9 +22,10 @@ fn call(mem: Memory&, sp: i32, words: const i32[:], op: Op) -> i32 {
         if found { at = found; }
     }
     let data = words[at..];
-    if data[1] == 2 { return data[0]; }
+    if data[1] == 2 { return CallResult { data[0], .. }; }
+    let result = CallResult { inject_return: (data[1] & 4) != 0, .. };
     let shift = data[0];
-    let fixed = data[1] != 0;
+    let fixed = (data[1] & 1) != 0;
     let purge = data[2];
     let override = words[op.data];
     let unknown = 2147483647;
@@ -31,7 +34,7 @@ fn call(mem: Memory&, sp: i32, words: const i32[:], op: Op) -> i32 {
     // variable extrapop. An explicit depth change can resolve an unknown purge.
     if !fixed && purge == unknown && override == unknown {
         if words[op.data + 1] != 1 { write(mem, sp, Value { .. }); }
-        return -1;
+        return result;
     }
     var delta: i64 = shift;
     if !fixed {
@@ -43,7 +46,7 @@ fn call(mem: Memory&, sp: i32, words: const i32[:], op: Op) -> i32 {
         v.bits = (v.bits + delta as! u64) & mask(width(sp));
         write(mem, sp, v);
     }
-    return -1;
+    return result;
 }
 
 struct MemoryProbe { address: u64, size: i32 }
@@ -213,7 +216,9 @@ fn walk(words: const i32[:], code: Instruction[:], ops: Op[:], entry: i32, sp: i
                         fork(pending, mem, pc, words[op.data + 1 + i], -1, extra, scope);
                     }
                 } else if op.code == 7 || op.code == 8 {
-                    let target = call(mem, sp, words, op);
+                    let effect = call(mem, sp, words, op);
+                    let target = effect.inline_entry;
+                    if !effect.inject_return && op.dest >= 0 { at = ins.first + op.dest; }
                     if target >= 0 {
                         if scope.depth >= 64 {
                             budget.inline_limit = true;

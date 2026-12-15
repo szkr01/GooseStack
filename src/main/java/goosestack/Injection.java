@@ -9,7 +9,8 @@ import ghidra.program.model.pcode.*;
 
 /** Materialize compiler-provided P-code, keeping relative jumps local to each emitted snippet. */
 final class Injection {
-    record InstructionCode(List<PcodeOp> ops, Set<PcodeOp> inserted, Map<PcodeOp, Resume> resumes) {}
+    record InstructionCode(List<PcodeOp> ops, Set<PcodeOp> inserted, Map<PcodeOp, Resume> resumes,
+        Map<PcodeOp, Integer> returnEnds) {}
     record Resume(int fallthrough, int taken) {}
     private record Branch(int output, int target, PcodeOp op) {}
 
@@ -17,30 +18,38 @@ final class Injection {
     private final PcodeInjectLibrary library;
     private final PrototypeModel defaultModel;
     private final boolean modeMarkerIsNoop;
+    private final InjectPayload defaultReturn;
+    private final boolean sharedIndirectReturn;
 
     Injection(Program program, PrototypeModel defaultModel, boolean modeMarkerIsNoop) {
         this.program = program;
         this.defaultModel = defaultModel;
         this.modeMarkerIsNoop = modeMarkerIsNoop;
         library = program.getCompilerSpec().getPcodeInjectLibrary();
+        defaultReturn = returnPayload(defaultModel);
+        sharedIndirectReturn = (defaultReturn == null || defaultReturn.getClass() == InjectPayloadSleigh.class)
+            && Arrays.stream(program.getCompilerSpec().getCallingConventions())
+                .allMatch(model -> returnPayload(model) == null || returnPayload(model) == defaultReturn);
     }
 
     InstructionCode expand(Instruction ins, PcodeOp[] original) {
         // Common path: no P-code replacement means no lists or metadata to maintain.
         boolean needs = false;
         for (PcodeOp op : original) {
-            if (op.getOpcode() == PcodeOp.CALLOTHER || op.getOpcode() == PcodeOp.CALL) {
+            if (op.getOpcode() == PcodeOp.CALLOTHER || op.getOpcode() == PcodeOp.CALL ||
+                (defaultReturn != null && op.getOpcode() == PcodeOp.CALLIND)) {
                 needs = true;
                 break;
             }
         }
         if (!needs) {
-            return new InstructionCode(Arrays.asList(original), Set.of(), Map.of());
+            return new InstructionCode(Arrays.asList(original), Set.of(), Map.of(), Map.of());
         }
         var output = new ArrayList<PcodeOp>(original.length);
         Set<PcodeOp> inserted = Collections.newSetFromMap(new IdentityHashMap<>());
         Map<PcodeOp, Resume> rawResumes = new IdentityHashMap<>();
-        int[] positions = emit(ins, original, output, inserted, rawResumes, new HashSet<>(), 0);
+        Map<PcodeOp, Integer> returnEnds = new IdentityHashMap<>();
+        int[] positions = emit(ins, original, output, inserted, rawResumes, returnEnds, new HashSet<>(), 0);
         Map<PcodeOp, Resume> resumes = new IdentityHashMap<>();
         for (var entry : rawResumes.entrySet()) {
             var raw = entry.getValue();
@@ -48,11 +57,12 @@ final class Injection {
                 raw.fallthrough() < 0 ? -1 : positions[Math.min(raw.fallthrough(), original.length)],
                 raw.taken() < 0 ? -1 : positions[Math.min(raw.taken(), original.length)]));
         }
-        return new InstructionCode(output, inserted, resumes);
+        return new InstructionCode(output, inserted, resumes, returnEnds);
     }
 
     private int[] emit(Instruction ins, PcodeOp[] chunk, List<PcodeOp> output, Set<PcodeOp> inserted,
-            Map<PcodeOp, Resume> resumes, Set<Address> activeFixups, int depth) {
+            Map<PcodeOp, Resume> resumes, Map<PcodeOp, Integer> returnEnds,
+            Set<Address> activeFixups, int depth) {
         if (depth > 32 || output.size() > 16384) {
             throw new Snapshot.Unsupported("injection expansion limit");
         }
@@ -70,7 +80,7 @@ final class Injection {
                         InjectPayload fixup = library.getPayload(InjectPayload.CALLFIXUP_TYPE, target.getCallFixup());
                         PcodeOp[] replacement = materialize(fixup, ins, target.getEntryPoint(), null);
                         if (replacement != null && replacement.length != 0) {
-                            emit(ins, replacement, output, inserted, resumes, activeFixups, depth + 1);
+                            emit(ins, replacement, output, inserted, resumes, returnEnds, activeFixups, depth + 1);
                             stockOrigin = index + 1 - replacement.length;
                             activeFixups.remove(dest);
                             continue;
@@ -83,8 +93,26 @@ final class Injection {
                         InjectPayload payload = returnPayload(model == null ? defaultModel : model);
                         PcodeOp[] replacement = materialize(payload, ins, dest, null);
                         if (replacement != null && replacement.length != 0) {
-                            emit(ins, replacement, output, inserted, resumes, activeFixups, depth + 1);
+                            emit(ins, replacement, output, inserted, resumes, returnEnds, activeFixups, depth + 1);
                             stockOrigin = index + 1 - replacement.length;
+                        }
+                    }
+                }
+                case PcodeOp.CALLIND -> {
+                    output.add(op);
+                    if (defaultReturn != null) {
+                        // A static SLEIGH payload using inst_ref or inst_dest cannot
+                        // materialize with both addresses null. Use the same body
+                        // for every computed target only when the compiler agrees.
+                        PcodeOp[] replacement = sharedIndirectReturn
+                            ? materialize(defaultReturn, ins, null, null) : null;
+                        if (replacement == null) {
+                            throw new Snapshot.Unsupported("target-dependent call mechanism injection");
+                        }
+                        if (replacement.length != 0) {
+                            emit(ins, replacement, output, inserted, resumes, returnEnds, activeFixups, depth + 1);
+                            stockOrigin = index + 1 - replacement.length;
+                            returnEnds.put(op, output.size());
                         }
                     }
                 }
@@ -92,7 +120,7 @@ final class Injection {
                     InjectPayload payload = userPayload(op);
                     PcodeOp[] replacement = materialize(payload, ins, null, op);
                     if (replacement != null) {
-                        emit(ins, replacement, output, inserted, resumes, activeFixups, depth + 1);
+                        emit(ins, replacement, output, inserted, resumes, returnEnds, activeFixups, depth + 1);
                         stockOrigin = index + 1 - replacement.length;
                     }
                     else {
@@ -138,6 +166,14 @@ final class Injection {
             }
         }
         return positions;
+    }
+
+    boolean handlesIndirectReturn(PrototypeModel model) {
+        return sharedIndirectReturn && returnPayload(model) == defaultReturn;
+    }
+
+    boolean usesIndirectReturn(PrototypeModel model) {
+        return defaultReturn != null && handlesIndirectReturn(model);
     }
 
     InjectPayload returnPayload(PrototypeModel model) {
