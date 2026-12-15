@@ -1,0 +1,94 @@
+import values;
+
+// Instructions share one flat operation array. Variable-length operand lists,
+// call metadata and indirect destinations remain in the immutable input.
+struct Reader { words: const i32[:], at: i64 }
+struct Op { code: i32, dest: i32, a: Input, b: Input, data: i64 }
+struct Instruction {
+    first: i64, end: i64, next: i32, flags: i32, lea: i32,
+    operands: i64, count: i32, access: i32, prototype: i32, byte_hash: i32
+}
+
+fn word(r: Reader&) -> i32 {
+    let result = r.words[r.at];
+    r.at++;
+    return result;
+}
+
+fn wide(r: Reader&) -> u64 {
+    let lo = r.word() as! u32;
+    let hi = r.word() as! u32;
+    return lo | (hi as u64 << 32);
+}
+
+fn input(r: Reader&) -> Input {
+    let id = r.word();
+    if id < -511 || id == -256 { abort("bad constant width"); }
+    if id < -256 {
+        let record_at = r.at;
+        r.at += 3;
+        let killed = r.word();
+        r.at += killed;
+        return Input { id, record_at as u64 };
+    }
+    if id < 0 { return Input { id, r.wide() }; }
+    return Input { id };
+}
+
+fn instructions(r: Reader&, n: i32, check_runs: bool, code: Instruction[>..]&, ops: Op[>..]&) {
+    for i in n {
+        var ins = Instruction { first: ops.len, .. };
+        if check_runs {
+            ins.prototype = r.word();
+            ins.byte_hash = r.word();
+        }
+        ins.next = r.word();
+        ins.flags = r.word();
+        ins.lea = r.word();
+        ins.count = r.word();
+        ins.operands = r.at;
+        for j in ins.count {
+            r.word(); // existing primary reference
+            let length = r.word();
+            r.at += length;
+        }
+        let count = r.word();
+        for j in count {
+            let tag = r.word();
+            let kind = tag & 127;
+            var op = Op { code: kind, data: r.at, .. };
+            match kind {
+                2..4 => {
+                    op.a = r.input();
+                    op.b = r.input();
+                    // Use the last memory access from the original instruction.
+                    if (tag & 128) == 0 { ins.access = width(op.b.id); }
+                },
+                4..6 => {
+                    op.data = r.word();
+                    op.dest = r.word();
+                    if kind == 5 { op.a = r.input(); }
+                },
+                6 => {
+                    let targets = r.word();
+                    r.at += targets;
+                },
+                7..9 => {
+                    if kind == 8 { op.a = r.input(); }
+                    op.data = r.at;
+                    r.at += 5;
+                    let killed = r.word();
+                    r.at += killed;
+                },
+                _ => {
+                    op.dest = r.word();
+                    op.a = r.input();
+                    op.b = r.input();
+                }
+            }
+            ops.push(op);
+        }
+        ins.end = ops.len;
+        code.push(ins);
+    }
+}

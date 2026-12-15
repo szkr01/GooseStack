@@ -1,0 +1,203 @@
+// Abstract P-code values. A stack value is the entry SP plus a modular byte displacement.
+import std;
+import dictionary;
+
+let UNKNOWN = 0;
+let NUMBER = 1;
+let STACK = 2;
+let CALLEE = 3;
+// Each other symbolic base denotes a separate register-relative address space.
+let SUSPECT = 4;
+let SYMBOL = 5;
+
+struct Value { bits: u64, kind: i32 }
+struct Input { id: i32, immediate: u64 = 0 }
+struct Cell { value: Value, base: i64, size: i32, epoch: i32, written: i32 }
+struct Change { key: i64, old: Cell }
+struct Memory {
+    big: bool, epoch: i32, saving: bool, next_symbol: i32,
+    cells: dictionary<i64, Cell>&, trail: Change[>..<]&, callees: dictionary<u64, i64>&,
+    pages: dictionary<u64, i64>&, missing_ram: bool = false,
+    ram_min: u64 = 0, ram_max: u64 = 0xffffffffffffffff
+}
+
+fn number(x: u64) -> Value { Value { x, NUMBER } }
+fn numeric(value: Value) -> bool { value.kind == NUMBER || value.kind == SUSPECT }
+fn width(id: i32) -> i32 { if id < 0 { (-id) & 255 } else { id & 255 } }
+fn mask(size: i32) -> u64 {
+    if size >= 8 { 0xffffffffffffffff } else { (1 as u64 << (size * 8)) - 1 }
+}
+fn signed(x: u64, size: i32) -> i64 {
+    if size <= 0 || size >= 8 { return x as! i64; }
+    let shift = 64 - 8 * size;
+    return (x << shift) as! i64 >> shift;
+}
+
+// Registers, instruction-local uniques and stack memory have disjoint key ranges.
+// Only a complete symbolic write can reconstitute a pointer. Constants can be
+// recovered piecemeal, including from an overlapping subregister.
+fn load(mem: Memory&, base: i64, size: i32, epoch: i32) -> Value {
+    if size <= 0 { return Value { .. }; }
+    var result = Value { .. };
+    for i in size {
+        let cell = mem.cells.get(base + i);
+        guard cell else { return Value { .. }; }
+        if cell.epoch != epoch || cell.value.kind == UNKNOWN { return Value { .. }; }
+        if cell.value.kind != NUMBER {
+            if cell.base != base || cell.size != size || (i != 0 && result != cell.value) {
+                return Value { .. };
+            }
+            result = cell.value;
+        } else {
+            if result.kind != UNKNOWN && result.kind != NUMBER { return Value { .. }; }
+            let pos = if mem.big { size - i - 1 } else { i };
+            if pos < 8 { result.bits |= cell.value.bits << (8 * pos); }
+            result.kind = NUMBER;
+        }
+    }
+    return result;
+}
+
+fn store(mem: Memory&, base: i64, size: i32, epoch: i32, value: Value) {
+    for i in size {
+        let key = base + i;
+        var cell .= mem.cells.get_or_insert(key, Cell { .. });
+        if mem.saving { mem.trail.push(Change { key, cell }); }
+        var v = value;
+        if v.kind == NUMBER {
+            let pos = if mem.big { size - i - 1 } else { i };
+            v.bits = if pos < 8 { (v.bits >> (8 * pos)) & 255 } else { 0 };
+        }
+        cell = Cell { v, base, size, epoch, mem.epoch };
+    }
+}
+
+fn restore(mem: Memory&, mark: i64) {
+    while mem.trail.len > mark {
+        let change = mem.trail.pop();
+        mem.cells.insert(change.key, change.old);
+    }
+}
+
+fn read(mem: Memory&, arg: Input) -> Value {
+    if arg.id < -256 { return Value { arg.immediate, CALLEE }; }
+    if arg.id < 0 { return number(arg.immediate & mask(width(arg.id))); }
+    if arg.id == 0 { return Value { .. }; }
+    let epoch: i32 = if arg.id >= 0x40000000 { mem.epoch } else { 0 };
+    let v = load(mem, arg.id >> 8, width(arg.id), epoch);
+    // VarnodeContext marks register zero and -1 as suspect on the next
+    // instruction. Copies of those values can be read whole but not split.
+    if arg.id < 0x20000000 && v.kind == NUMBER && (v.bits == 0 || v.bits == 0xffffffffffffffff) {
+        let first = mem.cells.get(arg.id >> 8);
+        if first && first.written != mem.epoch { return Value { v.bits, SUSPECT }; }
+    }
+    if v.kind == UNKNOWN && arg.id < 0x20000000 && width(arg.id) >= 2 {
+        return Value { 0, SYMBOL + arg.id };
+    }
+    return v;
+}
+
+fn write(mem: Memory&, id: i32, value: Value) {
+    if id <= 0 { return; }
+    let epoch: i32 = if id >= 0x40000000 { mem.epoch } else { 0 };
+    if value.kind == UNKNOWN && id < 0x20000000 && width(id) >= 2 {
+        // An overwritten register starts a new base. Its previous stores must
+        // never be visible through an unrelated value of the same register.
+        mem.next_symbol++;
+        store(mem, id >> 8, width(id), epoch, Value { 0, mem.next_symbol });
+    } else {
+        store(mem, id >> 8, width(id), epoch, value);
+    }
+}
+
+fn symbolic(v: Value) -> bool { v.kind == STACK || v.kind >= SYMBOL }
+fn memory_key(pointer: Value) -> i64 {
+    (pointer.kind as i64 << 32) + (pointer.bits as! i32)
+}
+
+fn boolean(b: bool) -> Value { number(if b { 1 } else { 0 }) }
+
+// Opcodes are Ghidra PcodeOp values. Operations that cannot preserve a
+// displacement invalidate their output instead of fabricating an address.
+fn calculate(op: i32, a: Value, b: Value, size: i32, out: i32, sp_size: i32, same: bool) -> Value {
+    let unknown = Value { .. };
+    if out == 0 { return unknown; }
+    if (op == 26 || op == 20) && same { return number(0); }
+    if op == 1 || op == 67 { return a; }
+    if a.kind == UNKNOWN || a.kind == CALLEE || b.kind == CALLEE { return unknown; }
+    let x = a.bits;
+    let y = b.bits;
+    let m = mask(out);
+    if op == 17 || op == 18 {
+        if symbolic(a) { return unknown; }
+        if op == 18 { return Value { (signed(x, size) as! u64) & m, a.kind }; }
+        return Value { x & m, a.kind };
+    }
+    if numeric(a) {
+        if op == 24 { return number((0 - x) & m); }
+        if op == 25 { return number(~x & m); }
+        if op == 37 { return boolean(x == 0); }
+    }
+    if b.kind == UNKNOWN { return unknown; }
+    if op == 63 {
+        if !numeric(b) || out > 8 { return unknown; }
+        if symbolic(a) {
+            if y == 0 && out == sp_size { return a; }
+            return unknown;
+        }
+        // SymbolicPropogator models even wide constants with a Java long.
+        // In particular a high-half SUBPIECE of a 16-byte product shifts by 64.
+        return number(((signed(x, size) >> (8 * (y & 7))) as! u64) & m);
+    }
+    if symbolic(a) || symbolic(b) {
+        if symbolic(a) && symbolic(b) {
+            if a == b && op == 20 { return number(0); }
+            if a == b && (op == 27 || op == 28) { return a; }
+            return unknown;
+        }
+        let base = if symbolic(a) { a } else { b };
+        let k = if symbolic(a) { y } else { x };
+        if op == 19 { return Value { (base.bits + k) & m, base.kind }; }
+        if op == 20 && symbolic(a) { return Value { (base.bits - k) & m, base.kind }; }
+        if op == 27 && (k & 1) == 0 { return Value { base.bits & k & m, base.kind }; }
+        if op == 28 && k == 0 { return base; }
+        return unknown;
+    }
+    let suspect = a.kind == SUSPECT || b.kind == SUSPECT;
+    let sx = signed(x, size);
+    let sy = signed(y, size);
+    let sign: u64 = 1 as u64 << (8 * min(8, max(1, size)) - 1);
+    let shift = y & 63;
+    match op {
+        11 => boolean(x == y),
+        12 => boolean(x != y),
+        13 => boolean(sx < sy),
+        14 => boolean(sx <= sy),
+        15 => boolean(x < y),
+        16 => boolean(x <= y),
+        19 => Value { (x + y) & m, if suspect && a != b { SUSPECT } else { NUMBER } },
+        20 => Value { (x - y) & m, if suspect && a != b { SUSPECT } else { NUMBER } },
+        21 => boolean(((x + y) & mask(size)) < x),
+        22 => boolean(((x ^ (x + y)) & (y ^ (x + y)) & sign) != 0),
+        23 => boolean(((x ^ y) & (x ^ (x - y)) & sign) != 0),
+        26 => number((x ^ y) & m),
+        27 => number(x & y & m),
+        28 => number((x | y) & m),
+        29 => Value { (x << shift) & m, a.kind },
+        30 => number(((x as! i64 >> shift) as! u64) & m),
+        31 => number((sx as! u64 >> shift) & m),
+        32 => number((x * y) & m),
+        33..37 => {
+            if y == 0 || (sx == (-9223372036854775807 - 1) && sy == -1) { return unknown; }
+            let z = match op {
+                33 => x / y, 34 => (sx / sy) as! u64,
+                35 => x % y, _ => (sx % sy) as! u64
+            };
+            number(z & m)
+        },
+        38 => number(x ^ y),
+        39 => number(x & y),
+        40 => number(x | y),
+        _ => unknown
+    }
+}

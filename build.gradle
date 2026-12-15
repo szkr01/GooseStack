@@ -1,5 +1,108 @@
-def ghidraInstallDir = System.getenv('GHIDRA_INSTALL_DIR') ?: findProperty('GHIDRA_INSTALL_DIR')
+def ghidraInstallDir = findProperty('GHIDRA_INSTALL_DIR') ?: System.getenv('GHIDRA_INSTALL_DIR')
 if (!ghidraInstallDir) {
     throw new GradleException('GHIDRA_INSTALL_DIR is not defined')
 }
 apply from: new File(ghidraInstallDir.toString(), 'support/buildExtension.gradle').canonicalPath
+
+def windows = System.getProperty('os.name').startsWith('Windows')
+def platform = windows ? 'win_x86_64' : 'linux_x86_64'
+def executable = windows ? 'goosestack.exe' : 'goosestack'
+def nativeFile = layout.buildDirectory.file("native/$platform/$executable")
+def localCompiler = file('.tools/goose-v2026.3-windows-x64/goose.exe')
+def compiler = System.getenv('GOOSE') ?: (windows && localCompiler.exists() ? localCompiler.path : 'goose')
+
+def generated = layout.buildDirectory.file('native/stack.c')
+tasks.register('compileGoose', Exec) {
+    inputs.dir('src/main/goose')
+    inputs.property('compiler', compiler)
+    outputs.file(generated)
+    doFirst { generated.get().asFile.parentFile.mkdirs() }
+    commandLine compiler, '-O2', '--standalone', '-o', generated.get().asFile, 'src/main/goose/main.goose'
+}
+
+tasks.register('buildGoose', Exec) {
+    dependsOn compileGoose
+    inputs.files(generated, 'src/main/goose/stdio_mode.c')
+    outputs.file(nativeFile)
+    doFirst {
+        if (!(System.getProperty('os.arch') in ['amd64', 'x86_64']) ||
+                !(windows || System.getProperty('os.name') == 'Linux')) {
+            throw new GradleException('Build on Windows or Linux x86-64')
+        }
+        nativeFile.get().asFile.parentFile.mkdirs()
+    }
+    // Link MinGW's thread runtime into the executable so Ghidra needs no compiler on PATH.
+    commandLine 'gcc', '-O2', generated.get().asFile, 'src/main/goose/stdio_mode.c',
+        '-o', nativeFile.get().asFile
+    args windows ? ['-static'] : ['-pthread', '-lm']
+}
+
+def unpacked = layout.buildDirectory.dir('extension-test')
+tasks.register('unpackExtension', Sync) {
+    dependsOn buildExtension
+    from { zipTree(buildExtension.archiveFile.get().asFile) }
+    into unpacked
+}
+
+def workloadFile = layout.buildDirectory.file(windows ? 'samples/workload.dll' : 'samples/workload.so')
+tasks.register('buildWorkload', Exec) {
+    inputs.file('src/test/c/workload.c')
+    outputs.file(workloadFile)
+    doFirst { workloadFile.get().asFile.parentFile.mkdirs() }
+    commandLine 'gcc', '-O2', '-shared', '-nostdlib', '-fno-stack-protector',
+        'src/test/c/workload.c', '-o', workloadFile.get().asFile
+    args windows ? ['-Wl,--entry,0'] : ['-fPIC']
+}
+
+tasks.register('compareStack', JavaExec) {
+    dependsOn testClasses, unpackExtension
+    def module = unpacked.get().dir('GooseStack').asFile
+    classpath = files(sourceSets.test.output, new File(module, 'lib/GooseStack.jar'),
+        configurations.testRuntimeClasspath)
+    mainClass = 'goosestack.CompareStack'
+    maxHeapSize = '4g'
+    systemProperty 'java.awt.headless', 'true'
+    systemProperty 'ghidra.external.modules', module
+    systemProperty 'application.settingsdir', layout.buildDirectory.dir('test-settings').get().asFile
+    def binary = project.findProperty('binary') ?: ''
+    if (project.hasProperty('workload')) {
+        if (binary) {
+            throw new GradleException('Use either -Pbinary or -Pworkload, not both')
+        }
+        dependsOn buildWorkload
+        binary = workloadFile.get().asFile
+    }
+    args ghidraInstallDir, binary, project.findProperty('rounds') ?: 1,
+        project.findProperty('workers') ?: 2, project.findProperty('flags') ?: 1,
+        project.hasProperty('depths')
+}
+
+check {
+    dependsOn compareStack
+}
+
+zipSource {
+    include 'src/main/goose/**'
+}
+buildExtension {
+    dependsOn buildGoose
+    // Ghidra's generic build script includes the project directory by default.
+    // Ship only the extension, never local logs, credentials, tools or scratch files.
+    exclude '**/.tools/**', '**/.git/**', '**/tools/**'
+    includeEmptyDirs = false
+    def payload = [
+        'extension.properties', 'Module.manifest', 'lib/GooseStack.jar', 'lib/GooseStack-src.zip',
+        'ghidra_scripts/UseGooseStack.java', 'README.md', 'CHANGELOG.md', 'THIRD_PARTY.md',
+        'licenses/Apache-2.0.txt', 'licenses/MinGW-w64-runtime.txt', 'licenses/winpthreads.txt',
+        "os/$platform/$executable"
+    ].collect { "GooseStack/$it".toString() }.toSet()
+    eachFile { entry ->
+        if (!payload.contains(entry.path)) {
+            entry.exclude()
+        }
+    }
+    from(nativeFile) {
+        into "GooseStack/os/$platform"
+        filePermissions { unix('755') }
+    }
+}

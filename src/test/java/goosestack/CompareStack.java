@@ -1,0 +1,548 @@
+package goosestack;
+
+import java.io.File;
+import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.util.*;
+
+import ghidra.GhidraApplicationLayout;
+import ghidra.app.cmd.disassemble.DisassembleCommand;
+import ghidra.app.cmd.function.CallDepthChangeInfo;
+import ghidra.app.plugin.core.analysis.AutoAnalysisManager;
+import ghidra.app.plugin.core.function.StackVariableAnalyzer;
+import ghidra.app.services.Analyzer;
+import ghidra.app.script.GhidraScriptUtil;
+import ghidra.app.util.importer.MessageLog;
+import ghidra.app.util.importer.ProgramLoader;
+import ghidra.base.project.GhidraProject;
+import ghidra.framework.Application;
+import ghidra.framework.HeadlessGhidraApplicationConfiguration;
+import ghidra.framework.options.Options;
+import ghidra.program.database.ProgramBuilder;
+import ghidra.program.model.address.*;
+import ghidra.program.model.data.*;
+import ghidra.program.model.listing.*;
+import ghidra.program.model.symbol.*;
+import ghidra.util.exception.CancelledException;
+import ghidra.util.task.TaskMonitor;
+import ghidra.util.task.TaskMonitorAdapter;
+
+/** Real Ghidra DB, stock analyzer and exported extension. Every trial rolls back to one checkpoint. */
+public final class CompareStack {
+    private static final TaskMonitor MONITOR = new TaskMonitorAdapter(true);
+
+    public static void main(String[] args) throws Exception {
+        Application.initializeApplication(new GhidraApplicationLayout(new File(args[0])),
+            new HeadlessGhidraApplicationConfiguration());
+        int workers = Integer.parseInt(args[3]);
+        require(workers >= 1 && workers <= 64, "Expected 1 to 64 workers");
+        require(Integer.parseInt(args[4]) >= 0 && Integer.parseInt(args[4]) < 4,
+            "Flags must be 0 (references), 1 (locals), 2 (params), or 3 (both)");
+        if (args[1].isEmpty()) {
+            fixtures(ProgramBuilder._X64, "windows", workers, new String[] {
+                "554889e54883ec2048894df8488b45f8488d55f8488b45204883c4205dc3",
+                "4883ec2848894c2410488b4424104883c428c3",
+                "4883ec2885c97406894c2410eb04895424108b4424104883c428c3",
+                "4883ec38488d4424204889442410488b542410890a4883c438c3",
+                "4883ec28894c241066895424128b4424104883c428c3",
+                "4883ec2848894c241048837c24100075f34883c428c3",
+                "4883ec28e8f7000000894424184883c428c3",
+                "488b442408c3",
+                "48894424f8488b4424f8c3",
+                "48894424e8488b4424e8c3",
+                "4883ec284883e4f048894c2410488b442410c3",
+                "488b842400080000488b842401080000488b84240000ffff488b8424fffffeffc3",
+                "4883ec2848894c2410c644241301488b4424104883c428c3",
+                "4883ec28488d44241048894424088b004883c428c3",
+                "4883ec2848894c2410488b4424104883c428c3",
+                // Stack pointer saved through another register-relative address space.
+                "4883ec28488d442410488941084889ca488b520889024883c428c3",
+                // A wide access starts in the middle of an earlier vector store.
+                "4883ec400f11442410488944242089442428483b44241c483b4424244883c440c3",
+                // A wide zero product contributes the index of a stack address.
+                "4883ec28b80500000031c948f7e1488d44941089084883c428c3",
+                // SymbolicPropogator stops on a long stream of identical instructions.
+                "4883ec2889442410" + "90".repeat(112) + "894424184883c428c3",
+                // A slot spanning offset 0 is rejected immediately, before the next access.
+                "488b4424fc8b4424fcc3",
+                "8b4424fc488b4424fcc3",
+                // Existing, unreferenced undefined types are not necessarily undefined1.
+                "48894424e8c3",
+                // 102 identical instructions are allowed; compare the first rejected one too.
+                "4883ec28" + "90".repeat(102) + "894424184883c428c3",
+                "4883ec28" + "90".repeat(103) + "894424184883c428c3",
+                "4883ec28" + "b001b002".repeat(54) + "894424184883c428c3",
+                // Concrete addresses: register-addressed writes must alias fixed RAM reads.
+                "48c7c100400000488921488b018950f8c3",
+                "48c7c100400000488921488b0425004000008950f8c3",
+                "48c7c1004000004889242500400000488b018950f8c3",
+                // Suspect constants are not readable through narrower subregisters.
+                "4883ec2831db4883c3014889de83e6018b4cb4104883c428c3",
+                // The same aliasing is required for an unaligned access across a page.
+                "48c7c1fc4f000048892425fc4f0000488b018950f8c3"
+            });
+            fixtures(ProgramBuilder._X86, "windows", workers, new String[] {
+                "5589e583ec108b45088945fc8b45fcc9c3",
+                "83ec10894c24048b44240483c410c3",
+                "5589e583ec108b450c8945f88d45f8c9c20800",
+                "83ec10e8f80000008944240483c410c3",
+                "8b442404c20400",
+                "c705004000000014000083ec106a07ff15004000008944240883c410c3",
+                "83ec106a07ff15104000008944240883c410c3",
+                "83ec10ffd08944240883c410c3",
+                "83ec10894c24048b44240483c410c3",
+                // The same imported function as sample6, via a register-based table lookup.
+                "b91040000083ec106a07ff118944240883c410c3"
+            });
+            fixtures(ProgramBuilder._AARCH64, null, workers, new String[] {
+                "ff8300d1e00b00f9e10b40f9ff830091c0035fd6",
+                "fd7bbea9fd030091e00f00f9e10f40f9fd7bc2a8c0035fd6"
+            });
+            fixtures(ProgramBuilder._ARM, null, workers, new String[] {
+                "00482de90db0a0e110d04de204008de504009de510d08de20088bde8"
+            });
+            fixtures(ProgramBuilder._PPC_32, null, workers, new String[] {
+                "9421ffe09061000880610008382100204e800020"
+            });
+        }
+        else {
+            GhidraScriptUtil.acquireBundleHostReference();
+            try {
+                benchmark(new File(args[1]), Integer.parseInt(args[2]), workers,
+                    Integer.parseInt(args[4]), Boolean.parseBoolean(args[5]));
+            }
+            finally {
+                GhidraScriptUtil.releaseBundleHostReference();
+            }
+        }
+        System.out.println("PASS GooseStack");
+    }
+
+    private static void require(boolean condition, String message) {
+        if (!condition) {
+            throw new AssertionError(message);
+        }
+    }
+
+    private static void fixtures(String language, String compiler, int workers, String[] bytes)
+            throws Exception {
+        ProgramBuilder b = new ProgramBuilder("StackSamples", language, compiler, null);
+        try {
+            Program p = b.getProgram();
+            b.createMemory("text", "1000", bytes.length * 256);
+            b.createMemory("data", "4000", 8192);
+            int setup = p.startTransaction("setup");
+            for (int i = 0; i < bytes.length; i++) {
+                byte[] data = HexFormat.of().parseHex(bytes[i]);
+                Address start = p.getAddressFactory().getDefaultAddressSpace().getAddress(0x1000 + i * 256);
+                AddressSet body = new AddressSet(start, start.add(data.length - 1));
+                p.getMemory().setBytes(start, data);
+                var disassemble = new DisassembleCommand(body, body, true);
+                disassemble.enableCodeAnalysis(false);
+                require(disassemble.applyTo(p), "disassembly failed at " + start);
+                Function f = p.getFunctionManager().createFunction("sample" + i, start, body,
+                    SourceType.ANALYSIS);
+                if (language.equals(ProgramBuilder._X64) && i == 8) {
+                    f.addLocalVariable(new LocalVariableImpl("saved", LongLongDataType.dataType, -8, p),
+                        SourceType.USER_DEFINED);
+                    f.setSignatureSource(SourceType.USER_DEFINED);
+                }
+                if (language.equals(ProgramBuilder._X64) && i == 9) {
+                    p.getReferenceManager().addStackReference(start, 0, -32, RefType.WRITE,
+                        SourceType.USER_DEFINED);
+                }
+                if (language.equals(ProgramBuilder._X86) && i == 4) {
+                    f.setStackPurgeSize(4);
+                }
+                if (language.equals(ProgramBuilder._X86) && i == 6) {
+                    var ext = p.getExternalManager().addExtFunction("sample.dll", "takeOne", null,
+                        SourceType.IMPORTED);
+                    ext.getFunction().setStackPurgeSize(4);
+                    p.getReferenceManager().addExternalReference(start.getNewAddress(0x4010), 0, ext,
+                        SourceType.IMPORTED, RefType.DATA);
+                }
+                if (language.equals(ProgramBuilder._X86) && i == 7) {
+                    CallDepthChangeInfo.setStackDepthChange(p, start.add(3), 4);
+                }
+                if (language.equals(ProgramBuilder._X86) && i == 8) {
+                    f.addLocalVariable(new LocalVariableImpl("preserved", IntegerDataType.dataType, -12, p),
+                        SourceType.USER_DEFINED);
+                    p.getReferenceManager().addStackReference(start.add(3), 0, -12, RefType.WRITE,
+                        SourceType.USER_DEFINED);
+                }
+                if (language.equals(ProgramBuilder._X64) && i == 21) {
+                    f.addLocalVariable(new LocalVariableImpl(null, DataType.DEFAULT, -8, p),
+                        SourceType.DEFAULT);
+                    DataType array = new ArrayDataType(Undefined1DataType.dataType, 4, 1);
+                    f.addLocalVariable(new LocalVariableImpl(null, array, -16, p), SourceType.DEFAULT);
+                }
+                if (language.equals(ProgramBuilder._X64) && i == 14) {
+                    f.setThunkedFunction(p.getFunctionManager().getFunctionAt(start.getNewAddress(0x1100)));
+                }
+            }
+            p.endTransaction(setup, true);
+            var manager = AutoAnalysisManager.getAnalysisManager(p);
+            require(manager.getAnalyzer("GooseStack") instanceof GooseStackAnalyzer,
+                "GooseStack not discovered in the packaged module");
+            depths(p, workers);
+            if (language.equals(ProgramBuilder._X64)) {
+                errorAndSelectionChecks(p, workers);
+            }
+            for (int flags = 0; flags < 4; flags++) {
+                List<String> expected = null;
+                for (Analyzer analyzer : List.of(new StackVariableAnalyzer(), new GooseStackAnalyzer())) {
+                    int tx = p.startTransaction("compare");
+                    try {
+                        run(p, analyzer, workers, flags, p.getMemory());
+                        List<String> actual = snapshot(p);
+                        if (expected == null) {
+                            expected = actual;
+                            require(count(actual, "R ") > 0, "empty stack reference oracle");
+                        }
+                        else {
+                            check(expected, actual);
+                            var stats = ((GooseStackAnalyzer) analyzer).statistics();
+                            int skip = language.startsWith("x86:") ? 1 : 0;
+                            require(stats.nativeFunctions() == bytes.length - skip &&
+                                stats.skipped() == skip && stats.fallback().isEmpty(),
+                                "unexpected fallback or skip " + stats);
+                            System.out.println("PASS " + language + " flags=" + flags + " refs=" +
+                                count(actual, "R ") + " vars=" + count(actual, "V ") + " " + stats);
+                        }
+                    }
+                    finally {
+                        p.endTransaction(tx, false);
+                    }
+                }
+            }
+            if (language.equals(ProgramBuilder._X86)) {
+                inlineComparison(p);
+            }
+        }
+        finally {
+            b.dispose();
+        }
+    }
+
+    private static void inlineComparison(Program p) throws Exception {
+        int setup = p.startTransaction("inline callee");
+        try {
+            // sample3 calls sample4. Writes can occur in either function's body.
+            p.getFunctionManager().getFunctionAt(
+                p.getAddressFactory().getDefaultAddressSpace().getAddress(0x1400)).setInline(true);
+        }
+        finally {
+            p.endTransaction(setup, true);
+        }
+        List<String> expected = null;
+        for (Analyzer analyzer : List.of(new StackVariableAnalyzer(), new GooseStackAnalyzer())) {
+            int tx = p.startTransaction("inline comparison");
+            try {
+                // A single worker gives the stock analyzer a reproducible write order.
+                run(p, analyzer, 1, 3, p.getMemory());
+                if (expected == null) {
+                    expected = snapshot(p);
+                }
+                else {
+                    check(expected, snapshot(p));
+                    var stats = ((GooseStackAnalyzer) analyzer).statistics();
+                    require(stats.nativeFunctions() == 0 && stats.fallback().containsKey("inline dependency"),
+                        "Inline callees were analyzed as independent functions");
+                }
+            }
+            finally {
+                p.endTransaction(tx, false);
+            }
+        }
+        System.out.println("PASS inline write ordering");
+    }
+
+    private static byte[] reply(int... fields) {
+        var data = ByteBuffer.allocate((fields.length + 2) * 4).order(ByteOrder.LITTLE_ENDIAN);
+        data.putInt(Packet.MAGIC).putInt(1);
+        for (int field : fields) {
+            data.putInt(field);
+        }
+        return data.array();
+    }
+
+    private static void errorAndSelectionChecks(Program p, int workers) throws Exception {
+        Function f = p.getFunctionManager().getFunctions(true).next();
+        var selection = new AddressSet(f.getEntryPoint().add(2));
+        List<String> initial = snapshot(p);
+        int tx = p.startTransaction("selection and cancellation");
+        try {
+            var analyzer = new GooseStackAnalyzer();
+            var cancelled = new TaskMonitorAdapter(true);
+            cancelled.cancel();
+            try {
+                analyzer.added(p, selection, cancelled, new MessageLog());
+                throw new AssertionError("Ignored cancellation");
+            }
+            catch (CancelledException expected) {
+                check(initial, snapshot(p));
+            }
+            var job = new Snapshot(p, true, false).write(new Packet(), f,
+                f.getVariables(VariableFilter.STACK_VARIABLE_FILTER), MONITOR);
+            byte[] bad = reply(0, 0, 1, 0, 0, 99999, 0, -8);
+            for (byte[] data : List.of(new byte[0], Arrays.copyOf(bad, 19), bad,
+                    reply(0, 0, 0, 1, 0, -4, 8, 0, -1),  // crosses zero
+                    reply(0, 0, 0, 1, 0, -8, 8, 0, 0),   // fabricated original
+                    reply(0, 0, 0, 1, 0, 16, 8, 1, -1),  // disabled parameters
+                    reply(0, 1, 1, 0, 0, 0, 0, -8),      // data on unsupported job
+                    reply(0, 0, 0, 0, 0, 0))) {          // trailing data
+                try {
+                    WriteBack.decode(data, List.of(job));
+                    throw new AssertionError("Invalid reply accepted");
+                }
+                catch (IOException expected) {
+                    check(initial, snapshot(p));
+                }
+            }
+            run(p, analyzer, workers, 1, selection);
+            require(analyzer.statistics().nativeFunctions() == 1, "overlapping selection missed entry");
+            List<String> first = snapshot(p);
+            require(count(first, "R ") > count(initial, "R "), "empty selection result");
+            run(p, analyzer, workers, 1, selection);
+            require(analyzer.statistics().skipped() == 1, "reanalyzed a referenced stack");
+            check(first, snapshot(p));
+            // Cancel at the first poll after a new reference appears. That function
+            // must be complete so a restart cannot skip a partially defined frame.
+            p.endTransaction(tx, false);
+            tx = p.startTransaction("cancel while applying");
+            var duringWrite = new TaskMonitorAdapter(true) {
+                @Override
+                public void checkCancelled() throws CancelledException {
+                    for (Instruction ins : job.instructions()) {
+                        for (Reference ref : ins.getReferencesFrom()) {
+                            if (ref instanceof StackReference) {
+                                cancel();
+                            }
+                        }
+                    }
+                    super.checkCancelled();
+                }
+            };
+            try {
+                analyzer.added(p, selection, duringWrite, new MessageLog());
+                throw new AssertionError("Cancellation after a reference was ignored");
+            }
+            catch (CancelledException expected) {
+                check(first, snapshot(p));
+            }
+            run(p, analyzer, workers, 1, selection);
+            check(first, snapshot(p));
+            System.out.println("PASS cancellation, malformed replies, selection and repeat analysis");
+        }
+        finally {
+            p.endTransaction(tx, false);
+        }
+    }
+
+    private static long count(List<String> list, String prefix) {
+        return list.stream().filter(x -> x.startsWith(prefix)).count();
+    }
+
+    private static long run(Program p, Analyzer analyzer, int workers, int flags, AddressSetView set)
+            throws Exception {
+        Options options = p.getOptions(Program.ANALYSIS_PROPERTIES).getOptions(analyzer.getName());
+        analyzer.registerOptions(options, p);
+        options.setBoolean("Create Local Variables", (flags & 1) != 0);
+        options.setBoolean("Create Param Variables", (flags & 2) != 0);
+        options.setInt("Max Threads", workers);
+        analyzer.optionsChanged(options, p);
+        MessageLog log = new MessageLog();
+        long start = System.nanoTime();
+        boolean success = analyzer.added(p, set, MONITOR, log);
+        long duration = System.nanoTime() - start;
+        require(success, analyzer.getName() + " failed " + log);
+        return duration;
+    }
+
+    private static List<String> snapshot(Program p) {
+        List<String> state = new ArrayList<>();
+        for (Function f : p.getFunctionManager().getFunctions(true)) {
+            StackFrame frame = f.getStackFrame();
+            String id = f.getEntryPoint().toString();
+            state.add("F " + id + " " + f.getSignatureSource() + " " + f.hasCustomVariableStorage() +
+                " " + frame.getFrameSize() + " " + frame.getReturnAddressOffset() + " " + frame.getParameterOffset() + " " +
+                f.getStackPurgeSize() + " " + f.getCallingConventionName());
+            for (Variable v : f.getAllVariables()) {
+                state.add("V " + id + " " + (v instanceof Parameter param ? param.getOrdinal() : "local") +
+                    " " + v.getName() + " " + v.getVariableStorage() + " " + v.getDataType().getPathName() +
+                    " " + v.getLength() + " " + v.getSource() + " " + v.getFirstUseOffset());
+            }
+            for (Instruction ins : p.getListing().getInstructions(f.getBody(), true)) {
+                Integer delta = CallDepthChangeInfo.getStackDepthChange(p, ins.getMinAddress());
+                if (delta != null) {
+                    state.add("D " + id + " " + ins.getMinAddress() + " " + delta);
+                }
+                for (Reference ref : ins.getReferencesFrom()) {
+                    if (ref instanceof StackReference stack) {
+                        state.add("R " + id + " " + ins.getMinAddress() + " " + ref.getOperandIndex() +
+                            " " + stack.getStackOffset() + " " + ref.getReferenceType() + " " +
+                            ref.getSource() + " " + ref.isPrimary());
+                    }
+                }
+            }
+        }
+        Collections.sort(state);
+        return state;
+    }
+
+    private static void check(List<String> expected, List<String> actual) {
+        if (expected.equals(actual)) {
+            return;
+        }
+        var missing = new TreeSet<>(expected);
+        missing.removeAll(actual);
+        var extra = new TreeSet<>(actual);
+        extra.removeAll(expected);
+        missing.stream().limit(25).forEach(x -> System.out.println("STOCK " + x));
+        extra.stream().limit(25).forEach(x -> System.out.println("GOOSE " + x));
+        throw new AssertionError("Different results, missing=" + missing.size() + " extra=" + extra.size());
+    }
+
+    private static void depths(Program p, int workers) throws Exception {
+        Snapshot snapshot = new Snapshot(p, true, false, true);
+        var functions = p.getFunctionManager().getFunctions(true);
+        int compared = 0, differences = 0;
+        Map<String, Integer> skipped = new TreeMap<>();
+        while (functions.hasNext()) {
+            List<Snapshot.Job> jobs = new ArrayList<>();
+            Packet input = new Packet();
+            input.put(Packet.MAGIC);
+            input.put(workers);
+            input.put(0);
+            while (functions.hasNext() && jobs.size() < 512 && input.size() < Packet.MAX_BYTES / 8) {
+                Function f = functions.next();
+                if (f.isThunk()) {
+                    continue;
+                }
+                int pos = input.size();
+                try {
+                    input.put(0);
+                    jobs.add(snapshot.write(input, f, f.getVariables(VariableFilter.STACK_VARIABLE_FILTER),
+                        MONITOR));
+                    input.set(pos, input.size() - pos - 1);
+                }
+                catch (Snapshot.Unsupported e) {
+                    skipped.merge(e.getMessage(), 1, Integer::sum);
+                    input.truncate(pos);
+                }
+            }
+            if (jobs.isEmpty()) {
+                continue;
+            }
+            input.set(2, jobs.size());
+            var reply = WriteBack.decode(NativeBatch.run(input, MONITOR), jobs);
+            for (int i = 0; i < jobs.size(); i++) {
+                if (reply[i].unsupported()) {
+                    skipped.merge(reply[i].reason(), 1, Integer::sum);
+                    continue;
+                }
+                var job = jobs.get(i);
+                var stock = new CallDepthChangeInfo(job.function());
+                boolean first = true;
+                require(reply[i].depths().length == job.instructions().size(), "Missing depth trace");
+                for (int j = 0; j < job.instructions().size(); j++) {
+                    Instruction ins = job.instructions().get(j);
+                    int expected = stock.getDepth(ins.getMinAddress());
+                    int actual = reply[i].depths()[j];
+                    compared++;
+                    if (expected != actual) {
+                        if (first && differences < 5000) {
+                            System.out.printf("DEPTH %s %s stock=%d goose=%d previous=%s%n",
+                                job.function().getEntryPoint(), ins.getMinAddress(), expected, actual,
+                                ins.getPrevious());
+                            first = false;
+                        }
+                        differences++;
+                    }
+                }
+            }
+        }
+        System.out.printf("Depths compared=%d differences=%d skippedFunctions=%s%n",
+            compared, differences, skipped);
+        require(compared > 0 && differences == 0, "stack depth mismatch");
+    }
+
+    private static void benchmark(File binary, int rounds, int workers, int flags, boolean trace)
+            throws Exception {
+        require(binary.isFile() && rounds > 0, "Expected binary and positive trial count");
+        Object consumer = new Object();
+        try (var loaded = ProgramLoader.builder().source(binary).load()) {
+            Program p = loaded.getPrimaryDomainObject(consumer);
+            try {
+                benchmark(p, rounds, workers, flags, trace);
+            }
+            finally {
+                p.release(consumer);
+            }
+        }
+    }
+
+    private static void benchmark(Program p, int rounds, int workers, int flags, boolean trace)
+            throws Exception {
+        int setup = p.startTransaction("prepare");
+        try {
+            var manager = AutoAnalysisManager.getAnalysisManager(p);
+            manager.initializeOptions();
+            Options options = p.getOptions(Program.ANALYSIS_PROPERTIES);
+            options.setBoolean("Stack", false);
+            options.setBoolean("GooseStack", false);
+            GhidraProject.analyze(p);
+        }
+        finally {
+            p.endTransaction(setup, true);
+        }
+        if (trace) {
+            depths(p, workers);
+        }
+        int tx = p.startTransaction("compare");
+        try {
+            var initial = snapshot(p);
+            long functions = count(initial, "F ");
+            require(functions > 0, "No functions found");
+            System.out.printf("Input %s %s functions=%d workers=%d existingRefs=%d%n", p.getName(),
+                p.getLanguageID(), functions, workers, count(initial, "R "));
+            Analyzer[] analyzers = { new StackVariableAnalyzer(), new GooseStackAnalyzer() };
+            long[][] times = new long[2][rounds];
+            List<String> expected = null;
+            for (int round = 0; round <= rounds; round++) {
+                for (int j = 0; j < 2; j++) {
+                    int index = (round + j) % 2;
+                    Analyzer analyzer = analyzers[index];
+                    long elapsed = run(p, analyzer, workers, flags, p.getMemory());
+                    if (round != 0) {
+                        times[index][round - 1] = elapsed;
+                    }
+                    var actual = snapshot(p);
+                    System.out.printf(Locale.ROOT, "trial=%d %s %.3f ms refs=%d vars=%d %s%n",
+                        round, analyzer.getName(), elapsed / 1e6, count(actual, "R "), count(actual, "V "),
+                        analyzer instanceof GooseStackAnalyzer g ? g.statistics() : "");
+                    if (expected == null) {
+                        expected = actual;
+                        require(count(expected, "R ") > count(initial, "R "), "No new stack references");
+                    }
+                    check(expected, actual);
+                    p.endTransaction(tx, false);
+                    tx = p.startTransaction("compare");
+                    check(initial, snapshot(p));
+                }
+            }
+            double stock = median(times[0]), goose = median(times[1]);
+            System.out.printf(Locale.ROOT, "PASS median (%d pairs) stock=%.3f ms GooseStack=%.3f ms %.3fx%n",
+                rounds, stock / 1e6, goose / 1e6, stock / goose);
+        }
+        finally {
+            p.endTransaction(tx, false);
+        }
+    }
+
+    private static double median(long[] values) {
+        Arrays.sort(values);
+        return (values[values.length / 2] + values[(values.length - 1) / 2]) / 2.0;
+    }
+}

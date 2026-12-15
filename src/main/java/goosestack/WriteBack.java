@@ -1,0 +1,233 @@
+package goosestack;
+
+import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.util.*;
+
+import ghidra.program.model.data.DataType;
+import ghidra.program.model.data.Undefined;
+import ghidra.program.model.lang.PrototypeModel;
+import ghidra.program.model.listing.*;
+import ghidra.program.model.listing.Function.FunctionUpdateType;
+import ghidra.program.model.symbol.*;
+import ghidra.program.util.VariableStorageConflicts;
+import ghidra.util.Msg;
+import ghidra.util.exception.*;
+import ghidra.util.task.TaskMonitor;
+
+/** Validate a complete reply before allowing the first edit. Ghidra owns types and storage. */
+final class WriteBack {
+    record Ref(Instruction instruction, int operand, int offset) {}
+    record Slot(int offset, DataType type, boolean parameter) {}
+    record Result(List<Ref> refs, List<Slot> slots, int[] depths, int status) {
+        boolean unsupported() {
+            return status != 0;
+        }
+
+        String reason() {
+            return status == 2 ? "unmapped RAM input" : "native limit";
+        }
+    }
+
+    static Result[] decode(byte[] bytes, List<Snapshot.Job> jobs) throws IOException {
+        ByteBuffer data = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN);
+        Result[] decoded = new Result[jobs.size()];
+        if (data.remaining() < 8 || data.getInt() != Packet.MAGIC || data.getInt() != jobs.size()) {
+            throw new IOException("Invalid GooseStack reply header");
+        }
+        for (int count = 0; count < jobs.size(); count++) {
+            if (data.remaining() < 20) {
+                throw new IOException("Truncated function result");
+            }
+            int id = data.getInt(), status = data.getInt();
+            int n = data.getInt(), m = data.getInt(), d = data.getInt();
+            if (id < 0 || id >= jobs.size() || decoded[id] != null ||
+                n < 0 || m < 0 || (status == 0 && d != ((jobs.get(id).flags() & 16) == 0
+                    ? 0 : jobs.get(id).instructions().size())) ||
+                n * 12L + m * 16L + d * 4L > data.remaining() ||
+                (status != 0 && ((status != 1 && status != 2) || n != 0 || m != 0 || d != 0))) {
+                throw new IOException("Invalid function result");
+            }
+            Snapshot.Job job = jobs.get(id);
+            List<Instruction> code = job.instructions();
+            List<Ref> refs = new ArrayList<>(n);
+            Set<Long> seen = new HashSet<>();
+            for (int i = 0; i < n; i++) {
+                int pc = data.getInt(), operand = data.getInt(), offset = data.getInt();
+                if (pc < 0 || pc >= code.size() || operand < 0 ||
+                    operand >= code.get(pc).getNumOperands() || !Snapshot.inRange(offset) ||
+                    !seen.add(((long) pc << 32) | operand)) {
+                    throw new IOException("Invalid stack reference");
+                }
+                refs.add(new Ref(code.get(pc), operand, offset));
+            }
+            List<Slot> slots = new ArrayList<>(m);
+            long previous = (long) Integer.MIN_VALUE - 1;
+            for (int i = 0; i < m; i++) {
+                int offset = data.getInt(), size = data.getInt(), kind = data.getInt(), original = data.getInt();
+                if (offset <= previous || !Snapshot.inRange(offset) || size < 0 || size > 131072 ||
+                        (offset < 0 && offset + size > 0) || kind < 0 || kind > 1 ||
+                        original < -1 || original >= job.existing().size()) {
+                    throw new IOException("Invalid stack variable");
+                }
+                DataType type;
+                if (original >= 0) {
+                    Variable prior = job.existing().get(original);
+                    if (prior.getStackOffset() != offset || prior.getLength() != size ||
+                            (prior instanceof Parameter) != (kind == 1)) {
+                        throw new IOException("Invalid preserved slot");
+                    }
+                    type = prior.getDataType();
+                }
+                else {
+                    if ((job.flags() & (1 << kind)) == 0) {
+                        throw new IOException("Unexpected slot for disabled option");
+                    }
+                    type = Undefined.getUndefinedDataType(size);
+                }
+                slots.add(new Slot(offset, type, kind == 1));
+                previous = offset;
+            }
+            int[] depths = new int[d];
+            for (int i = 0; i < d; i++) {
+                depths[i] = data.getInt();
+            }
+            decoded[id] = new Result(refs, slots, depths, status);
+        }
+        if (data.hasRemaining()) {
+            throw new IOException("Trailing GooseStack data");
+        }
+        return decoded;
+    }
+
+    static boolean protectedVariable(Variable v) {
+        return !v.isStackVariable() || v.isCompoundVariable() ||
+            !Undefined.isUndefined(v.getDataType()) ||
+            v.getSource().isHigherOrEqualPriorityThan(SourceType.IMPORTED);
+    }
+
+    static void apply(Function f, Result result, TaskMonitor monitor) throws CancelledException {
+        // Once a reference resolves to a variable, subsequent Stack runs intentionally
+        // skip this function. Complete each write-back before honoring the next cancel.
+        monitor.checkCancelled();
+        Program program = f.getProgram();
+        SourceType signature = f.getSignatureSource();
+        ReferenceManager manager = program.getReferenceManager();
+        for (Ref ref : result.refs()) {
+            Instruction ins = ref.instruction();
+            if (ins.getPrimaryReference(ref.operand()) == null) {
+                manager.addStackReference(ins.getMinAddress(), ref.operand(), ref.offset(),
+                    RefTypeFactory.getDefaultStackRefType(ins, ref.operand()), SourceType.ANALYSIS);
+            }
+        }
+        if (result.slots().isEmpty()) {
+            return;
+        }
+        List<Variable> proposed = new ArrayList<>();
+        for (Slot slot : result.slots()) {
+            DataType type = slot.type();
+            try {
+                proposed.add(slot.parameter()
+                    ? new ParameterImpl(null, type, slot.offset(), program)
+                    : new LocalVariableImpl(null, type, slot.offset(), program));
+            }
+            catch (InvalidInputException e) {
+                Msg.debug(WriteBack.class, e.getMessage());
+            }
+        }
+        List<Variable> locked = new ArrayList<>();
+        List<Variable> replaceable = new ArrayList<>();
+        for (Variable v : f.getAllVariables()) {
+            if (protectedVariable(v)) {
+                locked.add(v);
+            }
+            else if (v instanceof LocalVariable) {
+                replaceable.add(v);
+            }
+        }
+        var conflicts = new VariableStorageConflicts(proposed, locked, false, TaskMonitor.DUMMY);
+        try {
+            if (signature != SourceType.USER_DEFINED && signature != SourceType.IMPORTED) {
+                parameters(f, proposed, conflicts);
+            }
+            for (Variable v : proposed) {
+                if (v instanceof Parameter || conflicts.isConflicted(v, null)) {
+                    continue;
+                }
+                for (Variable old : replaceable) {
+                    if (old.getVariableStorage().intersects(v.getVariableStorage())) {
+                        f.removeVariable(old);
+                    }
+                }
+                try {
+                    VariableUtilities.checkVariableConflict(f, null, v.getVariableStorage(), false);
+                    f.addLocalVariable(v, SourceType.DEFAULT);
+                }
+                catch (InvalidInputException | DuplicateNameException e) {
+                    Msg.debug(WriteBack.class, e.getMessage());
+                }
+            }
+        }
+        finally {
+            if (f.getSignatureSource() != signature) {
+                f.setSignatureSource(signature);
+            }
+        }
+    }
+
+    private static void parameters(Function f, List<Variable> proposed,
+            VariableStorageConflicts conflicts) {
+        List<Variable> stack = new ArrayList<>();
+        for (Variable v : proposed) {
+            if (v instanceof Parameter && !conflicts.isConflicted(v, null)) {
+                stack.add(v);
+            }
+        }
+        if (stack.isEmpty()) {
+            return;
+        }
+        PrototypeModel model = f.getCallingConvention();
+        if (model == null) {
+            model = f.getProgram().getCompilerSpec().getDefaultCallingConvention();
+        }
+        if (model == null || model.getStackParameterOffset() == null) {
+            return;
+        }
+        if (!f.getStackFrame().growsNegative()) {
+            Collections.reverse(stack);
+        }
+        List<Variable> merged = new ArrayList<>();
+        Deque<Parameter> old = new ArrayDeque<>(Arrays.asList(f.getParameters()));
+        for (Variable v : stack) {
+            int off = v.getStackOffset();
+            while (!old.isEmpty()) {
+                Parameter p = old.peek();
+                if (p.isStackVariable()) {
+                    int at = p.getStackOffset();
+                    if (off == at) {
+                        old.remove();
+                        break;
+                    }
+                    if (off >= 0 && off <= at || off <= 0 && off >= at) {
+                        break;
+                    }
+                }
+                merged.add(old.remove());
+            }
+            merged.add(v);
+        }
+        merged.addAll(old);
+        try {
+            f.replaceParameters(merged, f.hasCustomVariableStorage()
+                ? FunctionUpdateType.CUSTOM_STORAGE : FunctionUpdateType.DYNAMIC_STORAGE_ALL_PARAMS,
+                true, f.getSignatureSource());
+            if (!VariableUtilities.storageMatches(merged, f.getParameters())) {
+                f.replaceParameters(merged, FunctionUpdateType.CUSTOM_STORAGE, true, f.getSignatureSource());
+            }
+        }
+        catch (InvalidInputException | DuplicateNameException e) {
+            Msg.debug(WriteBack.class, e.getMessage());
+        }
+    }
+}

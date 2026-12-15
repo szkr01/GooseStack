@@ -1,0 +1,558 @@
+package goosestack;
+
+import java.util.*;
+
+import ghidra.app.cmd.function.CallDepthChangeInfo;
+import ghidra.program.model.address.Address;
+import ghidra.program.model.data.Undefined;
+import ghidra.program.model.lang.*;
+import ghidra.program.model.listing.*;
+import ghidra.program.model.mem.MemoryAccessException;
+import ghidra.program.model.pcode.PcodeOp;
+import ghidra.program.model.pcode.Varnode;
+import ghidra.program.model.scalar.Scalar;
+import ghidra.program.model.symbol.*;
+import ghidra.util.exception.CancelledException;
+import ghidra.util.task.TaskMonitor;
+
+/** Extract Ghidra objects on the analyzer thread. The child sees only function-local indices. */
+final class Snapshot {
+    static final int NO_REFERENCE = Integer.MIN_VALUE;
+    static final int BLOCKED = Integer.MAX_VALUE;
+    static final int MAX_INSTRUCTIONS = 65536;
+
+    static final class Unsupported extends RuntimeException {
+        Unsupported(String reason) {
+            super(reason, null, false, false);
+        }
+    }
+
+    record Job(Function function, List<Instruction> instructions, List<Variable> existing, int flags) {}
+
+    private final Program program;
+    private final Register sp;
+    private final boolean x86;
+    private final int flags;
+    private final PrototypeModel defaultModel;
+    private final Register[] context;
+    private final long minAddress;
+    private final long maxAddress;
+    private final Map<PrototypeModel, Varnode[]> returns = new HashMap<>();
+    private final Map<Address, Integer> pages = new HashMap<>();
+    private final Map<Integer, Varnode> memoryInputs = new LinkedHashMap<>();
+    private final Set<Long> pointers = new LinkedHashSet<>();
+    private boolean loadsPointers;
+
+    Snapshot(Program program, boolean locals, boolean params) {
+        this(program, locals, params, false);
+    }
+
+    Snapshot(Program program, boolean locals, boolean params, boolean traceDepths) {
+        this.program = program;
+        sp = program.getCompilerSpec().getStackPointer();
+        defaultModel = program.getCompilerSpec().getDefaultCallingConvention();
+        x86 = program.getLanguage().getProcessor().toString().equals("x86");
+        flags = (locals ? 1 : 0) | (params ? 2 : 0) | (program.getLanguage().isBigEndian() ? 8 : 0)
+            | (traceDepths ? 16 : 0);
+        context = program.getProgramContext().getRegistersWithValues();
+        Address low = program.getMemory().getMinAddress();
+        Address high = program.getMemory().getMaxAddress();
+        var space = program.getAddressFactory().getDefaultAddressSpace();
+        minAddress = low != null && low.getAddressSpace().equals(space) ? low.getOffset() : 0;
+        maxAddress = high != null && high.getAddressSpace().equals(space) ? high.getOffset() : -1L;
+    }
+
+    // Positive tokens pack register/unique byte offset and width. Negative tokens precede
+    // 64-bit constants. Zero represents an unavailable input or discarded output.
+    private static int location(long offset, int size, boolean unique) {
+        if (offset < 0 || offset >= (unique ? 0x400000 : 0x200000) || size < 1 || size > 255) {
+            throw new Unsupported("storage range");
+        }
+        return (unique ? 0x40000000 : 0) | ((int) offset << 8) | size;
+    }
+
+    private static int register(Register reg) {
+        if (reg == null) {
+            return 0;
+        }
+        if (!reg.getAddress().isRegisterAddress()) {
+            throw new Unsupported("memory-mapped registers");
+        }
+        return location(reg.getOffset(), reg.getMinimumByteSize(), false);
+    }
+
+    private int storage(Varnode node) {
+        if (node == null) {
+            return 0;
+        }
+        if (node.isRegister() || node.isUnique()) {
+            return location(node.getOffset(), node.getSize(), node.isUnique());
+        }
+        if (node.isAddress()) {
+            if (!node.getAddress().getAddressSpace().equals(program.getAddressFactory().getDefaultAddressSpace())) {
+                throw new Unsupported("secondary memory space");
+            }
+            int index = (int) node.getOffset() & 4095;
+            Address page = node.getAddress().subtract(index);
+            int id = pages.computeIfAbsent(page, k -> pages.size());
+            if (index + node.getSize() > 4096) {
+                // A fixed operand spanning two pages needs two consecutive tokens.
+                Address next = page.addWrap(4096);
+                int nextId = pages.computeIfAbsent(next, k -> pages.size());
+                if (nextId != id + 1 || nextId >= 512 || next.compareTo(page) <= 0) {
+                    throw new Unsupported("noncontiguous RAM pages");
+                }
+            }
+            return 0x20000000 | location((long) id * 4096 + index, node.getSize(), false);
+        }
+        return 0;
+    }
+
+    private void input(Packet out, Varnode node) {
+        if (node != null && node.isConstant()) {
+            if (node.getSize() < 1 || node.getSize() > 255) {
+                throw new Unsupported("constant width");
+            }
+            out.put(-node.getSize());
+            out.wide(node.getOffset());
+        }
+        else {
+            int id = storage(node);
+            if (node != null && node.isAddress()) {
+                memoryInputs.putIfAbsent(id, node);
+            }
+            out.put(id);
+        }
+    }
+
+    // Initial values for fixed RAM operands. Writes within the function and path
+    // restoration are handled by the same byte store as registers in Goose.
+    private void memoryValue(Packet out, Varnode node) {
+        Address address = node.getAddress();
+        if (address.getOffset() == 0 || address.getOffset() == -1L || address.getOffset() == 0xffffffffL) {
+            out.put(0);
+            return;
+        }
+        ReferenceManager refs = program.getReferenceManager();
+        Reference[] from = refs.getReferencesFrom(address);
+        if (from.length != 0 && from[0].isExternalReference()) {
+            Function target = program.getFunctionManager().getFunctionAt(from[0].getToAddress());
+            if (target != null && node.getSize() == program.getDefaultPointerSize()) {
+                out.put(-256 - node.getSize());
+                convention(out, target, true);
+                return;
+            }
+            out.put(0);
+            return;
+        }
+        var memory = program.getMemory();
+        var block = memory.getBlock(address);
+        if (block == null || block.isWrite()) {
+            out.put(0);
+            return;
+        }
+        ReferenceIterator to = refs.getReferencesTo(address);
+        for (int i = 0; i < 100 && to.hasNext(); i++) {
+            if (to.next().getReferenceType().isWrite()) {
+                out.put(0);
+                return;
+            }
+        }
+        try {
+            long offset = switch (node.getSize()) {
+                case 1 -> Byte.toUnsignedLong(memory.getByte(address));
+                case 2 -> Short.toUnsignedLong(memory.getShort(address));
+                case 4 -> Integer.toUnsignedLong(memory.getInt(address));
+                case 8 -> memory.getLong(address);
+                default -> 0;
+            };
+            if (offset != 0) {
+                out.put(-node.getSize());
+                out.wide(offset);
+                if (node.getSize() == program.getDefaultPointerSize()) {
+                    pointers.add(offset);
+                }
+                return;
+            }
+        }
+        catch (MemoryAccessException e) {
+            // Uninitialized storage.
+        }
+        out.put(0);
+    }
+
+    Job write(Packet out, Function f, Variable[] stack, TaskMonitor monitor)
+            throws CancelledException {
+        pages.clear();
+        memoryInputs.clear();
+        pointers.clear();
+        loadsPointers = false;
+        if (sp == null || sp.getBitLength() > 64 || defaultModel == null ||
+                !program.getLanguage().supportsPcode() || f.getEntryPoint().getAddressSpace().isOverlaySpace()) {
+            throw new Unsupported("language or overlay");
+        }
+        List<Instruction> code = new ArrayList<>();
+        Map<Address, Integer> indices = new HashMap<>();
+        int previous = 0, repeated = 0;
+        boolean checkRuns = false;
+        for (Instruction ins : program.getListing().getInstructions(f.getBody(), true)) {
+            if ((code.size() & 255) == 0) {
+                monitor.checkCancelled();
+            }
+            if (code.size() == MAX_INSTRUCTIONS || ins.getPrototype().hasDelaySlots()) {
+                throw new Unsupported("instruction limit or delay slot");
+            }
+            int prototype = ins.getPrototype().hashCode();
+            repeated = previous == prototype ? repeated + 1 : 1;
+            previous = prototype;
+            // Only potential long runs need byte hashes. Explicit fallthrough overrides
+            // can put non-adjacent instructions on the same path.
+            checkRuns |= repeated >= 102 || ins.isFallThroughOverridden();
+            indices.put(ins.getMinAddress(), code.size());
+            code.add(ins);
+        }
+        Integer entry = indices.get(f.getEntryPoint());
+        if (entry == null) {
+            throw new Unsupported("missing entry");
+        }
+        StackFrame frame = f.getStackFrame();
+        int jobFlags = flags | (frame.growsNegative() ? 4 : 0) | (checkRuns ? 32 : 0);
+        out.put(jobFlags);
+        out.put(register(sp));
+        out.put(frame.getParameterOffset());
+        out.put(entry);
+        out.put(code.size());
+        int count = out.size();
+        out.put(0);
+        List<Variable> existing = new ArrayList<>();
+        for (Variable v : stack) {
+            if (!WriteBack.protectedVariable(v)) {
+                if (!inRange(v.getStackOffset()) || v.getLength() > 65536) {
+                    throw new Unsupported("unusual existing slot");
+                }
+                existing.add(v);
+                out.put(v.getStackOffset());
+                out.put(v instanceof Parameter ? -v.getLength() : v.getLength());
+            }
+        }
+        out.set(count, (out.size() - count - 1) / 2);
+        count = out.size();
+        out.put(0);
+        for (Register reg : context) {
+            if (reg.isProcessorContext() || !reg.getAddress().isRegisterAddress()) {
+                continue;
+            }
+            RegisterValue value = program.getProgramContext().getRegisterValue(reg, f.getEntryPoint());
+            if (value != null && value.hasValue()) {
+                out.put(register(reg));
+                out.wide(value.getUnsignedValue().longValue());
+            }
+        }
+        out.set(count, (out.size() - count - 1) / 3);
+        for (int i = 0; i < code.size(); i++) {
+            if ((i & 127) == 0) {
+                monitor.checkCancelled();
+            }
+            Instruction ins = code.get(i);
+            if (checkRuns) {
+                out.put(ins.getPrototype().hashCode());
+                try {
+                    out.put(Arrays.hashCode(ins.getParsedBytes()));
+                }
+                catch (MemoryAccessException e) {
+                    out.put(ins.toString().hashCode());
+                }
+            }
+            instruction(out, ins, indices);
+        }
+        out.wide(minAddress);
+        out.wide(maxAddress);
+        int inputs = out.size();
+        out.put(0);
+        for (var entryValue : memoryInputs.entrySet()) {
+            out.put(entryValue.getKey());
+            memoryValue(out, entryValue.getValue());
+        }
+        // A literal pointer or the value of a read-only cell can identify an
+        // import slot. Follow just one additional indirection, never a full dump.
+        if (loadsPointers) {
+            int width = program.getDefaultPointerSize();
+            for (long value : List.copyOf(pointers)) {
+                Address address = f.getEntryPoint().getNewTruncatedAddress(value, true);
+                if ((address.getOffset() & 4095) + width > 4096 ||
+                        !program.getMemory().contains(address)) {
+                    continue;
+                }
+                Varnode node = new Varnode(address, width);
+                int id = storage(node);
+                if (memoryInputs.putIfAbsent(id, node) == null) {
+                    out.put(id);
+                    memoryValue(out, node);
+                }
+            }
+        }
+        out.set(inputs, memoryInputs.size());
+        out.put(pages.size());
+        for (var page : pages.entrySet()) {
+            out.wide(page.getKey().getOffset());
+            out.put(page.getValue());
+        }
+        // Keep numerically known function pointers usable in comparisons as well
+        // as through register and memory copies leading to an indirect call.
+        int table = out.size();
+        out.put(0);
+        int targets = 0;
+        for (long value : pointers) {
+            Address addr = f.getEntryPoint().getNewTruncatedAddress(value, true);
+            if (!program.getMemory().contains(addr)) {
+                continue;
+            }
+            Function target = program.getFunctionManager().getFunctionAt(addr);
+            if (target != null) {
+                out.wide(value);
+                convention(out, target, true);
+                targets++;
+            }
+        }
+        out.set(table, targets);
+        return new Job(f, code, existing, jobFlags);
+    }
+
+    static boolean inRange(int offset) {
+        return offset >= -65536 && offset <= 2048;
+    }
+
+    private void instruction(Packet out, Instruction ins, Map<Address, Integer> indices) {
+        FlowType flow = ins.getFlowType();
+        Address fall = ins.getFallThrough();
+        out.put(fall == null ? -1 : indices.getOrDefault(fall, -1));
+        out.put((flow.isTerminal() ? 1 : 0) | (flow.isCall() ? 2 : 0));
+        String mnemonic = x86 ? ins.getMnemonicString() : "";
+        boolean lea = mnemonic.equals("LEA");
+        out.put(lea ? register(ins.getRegister(0)) : 0);
+        PcodeOp[] original = ins.getPcode(true);
+        PcodeOp[] ops = flow.isCall() ? expandCallFixup(ins, original) : original;
+        boolean memory = lea;
+        int loadWidth = 0;
+        for (PcodeOp op : ops) {
+            if (op.getOpcode() == PcodeOp.LOAD) {
+                loadWidth = op.getOutput().getSize();
+                memory = true;
+            }
+            if (op.getOpcode() == PcodeOp.STORE) {
+                memory = true;
+            }
+        }
+        // A loop can have several concrete reads on the same operand. Seed all
+        // known destinations; the engine still computes the actual load address.
+        if (loadWidth > 0) {
+            for (Reference ref : ins.getReferencesFrom()) {
+                if (ref.getReferenceType().isRead() && ref.getToAddress().isMemoryAddress()) {
+                    Varnode node = new Varnode(ref.getToAddress(), loadWidth);
+                    memoryInputs.putIfAbsent(storage(node), node);
+                }
+            }
+        }
+        int operands = memory && !flow.isTerminal() ? ins.getNumOperands() : 0;
+        out.put(operands);
+        for (int i = 0; i < operands; i++) {
+            Reference ref = ins.getPrimaryReference(i);
+            Register pop = mnemonic.equals("POP") ? ins.getRegister(i) : null;
+            if (pop != null && pop.getName().contains("BP")) {
+                out.put(BLOCKED);
+            }
+            else if (ref instanceof StackReference sr &&
+                    program.getReferenceManager().getReferencedVariable(ref) == null) {
+                if (!inRange(sr.getStackOffset())) {
+                    throw new Unsupported("unusual existing reference");
+                }
+                out.put(sr.getStackOffset());
+            }
+            else {
+                out.put(ref == null ? NO_REFERENCE : BLOCKED);
+            }
+            int at = out.size();
+            out.put(0);
+            for (Object part : ins.getOpObjects(i)) {
+                if (part instanceof Register r) {
+                    out.put(register(r));
+                }
+                else if (part instanceof Scalar s) {
+                    out.put(0);
+                    out.put((int) s.getSignedValue());
+                }
+            }
+            out.set(at, out.size() - at - 1);
+        }
+        out.put(ops.length);
+        for (PcodeOp op : ops) {
+            int type = op.getOpcode();
+            boolean injected = original != ops && (type == PcodeOp.LOAD || type == PcodeOp.STORE)
+                && !Arrays.asList(original).contains(op);
+            out.put(injected ? type | 128 : type);
+            switch (type) {
+                case PcodeOp.BRANCH, PcodeOp.CBRANCH -> {
+                    Varnode dest = op.getInput(0);
+                    out.put(dest.isConstant() ? 1 : 0);
+                    out.put(dest.isConstant() ? (int) dest.getOffset() :
+                        indices.getOrDefault(dest.getAddress(), -1));
+                    if (type == PcodeOp.CBRANCH) {
+                        input(out, op.getInput(1));
+                    }
+                }
+                case PcodeOp.BRANCHIND -> {
+                    int at = out.size();
+                    out.put(0);
+                    for (Reference ref : ins.getReferencesFrom()) {
+                        RefType rt = ref.getReferenceType();
+                        if (rt.isJump() && rt.isComputed()) {
+                            out.put(indices.getOrDefault(ref.getToAddress(), -1));
+                        }
+                    }
+                    out.set(at, out.size() - at - 1);
+                }
+                case PcodeOp.CALL, PcodeOp.CALLIND -> call(out, op, ins, fall);
+                case PcodeOp.LOAD, PcodeOp.STORE -> {
+                    if ((int) op.getInput(0).getOffset() !=
+                            program.getAddressFactory().getDefaultAddressSpace().getSpaceID()) {
+                        throw new Unsupported("secondary memory space");
+                    }
+                    loadsPointers |= type == PcodeOp.LOAD &&
+                        op.getOutput().getSize() == program.getDefaultPointerSize();
+                    input(out, op.getInput(1));
+                    input(out, type == PcodeOp.LOAD ? op.getOutput() : op.getInput(2));
+                }
+                default -> {
+                    if (type == PcodeOp.COPY && op.getInput(0).isConstant() &&
+                            op.getInput(0).getSize() == program.getDefaultPointerSize()) {
+                        pointers.add(op.getInput(0).getOffset());
+                    }
+                    if (type == PcodeOp.CALLOTHER && hasInjection(op)) {
+                        throw new Unsupported("userop injection");
+                    }
+                    out.put(storage(op.getOutput()));
+                    input(out, op.getInput(type == PcodeOp.SEGMENTOP ? 2 : 0));
+                    input(out, op.getInput(1));
+                }
+            }
+        }
+    }
+
+    // SLEIGH exposes compiler fixups separately from the instruction P-code.
+    // Expand straight-line replacements, retaining the instruction's own memory
+    // access size and relative branch numbering. More complex injections need
+    // Ghidra's handling of control flow and storage side effects.
+    private PcodeOp[] expandCallFixup(Instruction ins, PcodeOp[] ops) {
+        int index = 0;
+        while (index < ops.length && ops[index].getOpcode() != PcodeOp.CALL) {
+            index++;
+        }
+        if (index == ops.length) {
+            return ops;
+        }
+        Address dest = ops[index].getInput(0).getAddress();
+        Function callee = program.getFunctionManager().getFunctionAt(dest);
+        if (callee == null || callee.getCallFixup() == null) {
+            return ops;
+        }
+        PcodeInjectLibrary library = program.getCompilerSpec().getPcodeInjectLibrary();
+        InjectPayload payload = library.getPayload(InjectPayload.CALLFIXUP_TYPE, callee.getCallFixup());
+        if (payload == null) {
+            throw new Unsupported("missing call fixup");
+        }
+        for (PcodeOp op : ops) {
+            if (op.getOpcode() == PcodeOp.CBRANCH || op.getOpcode() == PcodeOp.BRANCH) {
+                throw new Unsupported("branch around call fixup");
+            }
+        }
+        InjectContext ctx = library.buildInjectContext();
+        ctx.baseAddr = ins.getMinAddress();
+        ctx.nextAddr = ctx.baseAddr.add(ins.getDefaultFallThroughOffset());
+        ctx.callAddr = ctx.refAddr = dest;
+        PcodeOp[] replacement;
+        try {
+            replacement = payload.getPcode(program, ctx);
+        }
+        catch (Exception e) {
+            throw new Unsupported("unavailable call fixup");
+        }
+        if (replacement == null || replacement.length == 0) {
+            throw new Unsupported("empty call fixup");
+        }
+        for (PcodeOp op : replacement) {
+            int type = op.getOpcode();
+            if (type >= PcodeOp.BRANCH && type <= PcodeOp.RETURN && type != PcodeOp.CALLIND) {
+                throw new Unsupported("complex call fixup");
+            }
+        }
+        PcodeOp[] expanded = Arrays.copyOf(ops, ops.length - 1 + replacement.length);
+        System.arraycopy(replacement, 0, expanded, index, replacement.length);
+        System.arraycopy(ops, index + 1, expanded, index + replacement.length, ops.length - index - 1);
+        return expanded;
+    }
+
+    private boolean hasInjection(PcodeOp op) {
+        int id = (int) op.getInput(0).getOffset();
+        if (id < 0 || id >= program.getLanguage().getNumberOfUserDefinedOpNames()) {
+            return true;
+        }
+        String name = program.getLanguage().getUserDefinedOpName(id);
+        // ARM.cspec defines this mode marker as a no-op (r0 = r0).
+        if (name.equals("setISAMode") && program.getLanguage().getProcessor().toString().equals("ARM")) {
+            return false;
+        }
+        return program.getCompilerSpec().getPcodeInjectLibrary()
+            .getPayload(InjectPayload.CALLOTHERFIXUP_TYPE, name) != null;
+    }
+
+    private void call(Packet out, PcodeOp op, Instruction ins, Address fall) {
+        Address dest = op.getOpcode() == PcodeOp.CALL ? op.getInput(0).getAddress() : null;
+        Function target = dest == null ? null : program.getFunctionManager().getFunctionAt(dest);
+        if (dest == null) {
+            input(out, op.getInput(0));
+        }
+        Integer override = CallDepthChangeInfo.getStackDepthChange(program, ins.getMinAddress());
+        out.put(override == null ? Function.UNKNOWN_STACK_DEPTH_CHANGE : override);
+        out.put(ins.getLength());
+        convention(out, target, dest == null || !dest.equals(fall));
+    }
+
+    private void convention(Packet out, Function target, boolean clobber) {
+        if (target != null && target.isInline()) {
+            throw new Unsupported("inline call");
+        }
+        if (target != null && target.getCallFixup() != null) {
+            throw new Unsupported("unexpanded call fixup");
+        }
+        PrototypeModel model = target == null ? null : target.getCallingConvention();
+        if (model == null) {
+            model = defaultModel;
+        }
+        if (program.getCompilerSpec().getPcodeInjectLibrary().getPayload(
+                InjectPayload.CALLMECHANISM_TYPE, model.getName() + "@@inject_uponreturn") != null) {
+            throw new Unsupported("call mechanism injection");
+        }
+        out.put(model.getStackshift());
+        out.put(model.getExtrapop() == PrototypeModel.UNKNOWN_EXTRAPOP ? 0 : 1);
+        out.put(target != null && target.isStackPurgeSizeValid() ? target.getStackPurgeSize() :
+            Function.UNKNOWN_STACK_DEPTH_CHANGE);
+        int at = out.size();
+        out.put(0);
+        if (clobber) {
+            Varnode[] result = target != null && target.hasCustomVariableStorage()
+                ? target.getReturn().getVariableStorage().getVarnodes()
+                : returns.computeIfAbsent(model, m -> {
+                    VariableStorage store = m.getReturnLocation(
+                        Undefined.getUndefinedDataType(program.getDefaultPointerSize()), program);
+                    return store != null && store.isValid() ? store.getVarnodes() : new Varnode[0];
+                });
+            for (Varnode node : result) {
+                out.put(storage(node));
+            }
+            for (Varnode node : model.getKilledByCallList()) {
+                out.put(storage(node));
+            }
+        }
+        out.set(at, out.size() - at - 1);
+    }
+}

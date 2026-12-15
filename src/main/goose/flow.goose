@@ -1,0 +1,284 @@
+import frame;
+
+// A saved path owns a checkpoint in the undo log. Depth-first evaluation makes
+// restoration LIFO, so branches do not copy full register files or memory maps.
+struct Flow { source: i32, pc: i32, resume: i64, epoch: i32, mark: i64, extra: i32 }
+
+fn fork(pending: Flow[>..<]&, mem: Memory&, source: i32, pc: i32, resume: i64, extra: i32) {
+    if pc < 0 { return; }
+    pending.push(Flow { source, pc, resume, mem.epoch, mem.trail.len, extra });
+    mem.saving = true;
+}
+
+fn call(mem: Memory&, sp: i32, words: const i32[:], op: Op) {
+    let callee = read(mem, op.a);
+    var at = op.data + 2;
+    if callee.kind == CALLEE { at = callee.bits as i64; }
+    if numeric(callee) {
+        let found = mem.callees.get(callee.bits);
+        if found { at = found; }
+    }
+    let data = words[at..];
+    let shift = data[0];
+    let fixed = data[1] != 0;
+    let purge = data[2];
+    let override = words[op.data];
+    let unknown = 2147483647;
+    for i in data[3] { write(mem, data[4 + i], Value { .. }); }
+    // Ghidra uses stackshift for fixed extrapop, plus the callee's purge only for
+    // variable extrapop. An explicit depth change can resolve an unknown purge.
+    if !fixed && purge == unknown && override == unknown {
+        if words[op.data + 1] != 1 { write(mem, sp, Value { .. }); }
+        return;
+    }
+    var delta: i64 = shift;
+    if !fixed {
+        if purge == unknown { delta = 0; } else { delta += purge; }
+    }
+    if override != unknown { delta += override; }
+    if delta != 0 {
+        var v = read(mem, Input { sp });
+        v.bits = (v.bits + delta as! u64) & mask(width(sp));
+        write(mem, sp, v);
+    }
+}
+
+fn access(mem: Memory&, frame: Frame&, words: const i32[:], pc: i32, ins: Instruction, op: Op) {
+    let addr = read(mem, op.a);
+    let size = width(op.b.id);
+    if numeric(addr) {
+        // Concrete RAM aliases the fixed operands in the input packet. Keep full
+        // page addresses as keys, not the low 32 bits of a host pointer.
+        if addr.bits == 0 || addr.bits == 0xffffffff || addr.bits == 0xffffffffffffffff {
+            if op.code == 2 { write(mem, op.b.id, Value { .. }); }
+            return;
+        }
+        let offset = (addr.bits & 4095) as i64;
+        let key = addr.bits - offset as u64;
+        let page = mem.pages.get_or_insert(key, 0x800000 + mem.pages.count * 4096);
+        let base = page + offset;
+        if offset + size > 4096 {
+            let next = mem.pages.get_or_insert(key + 4096, 0x800000 + mem.pages.count * 4096);
+            if next != base - offset + 4096 { mem.missing_ram = true; return; }
+        }
+        if op.code == 3 {
+            let v = read(mem, op.b);
+            store(mem, base, size, 0, v);
+        } else {
+            let v = load(mem, base, size, 0);
+            if v.kind == UNKNOWN && addr.bits >= mem.ram_min && addr.bits <= mem.ram_max {
+                // Unseen RAM is not the same as a known, untrusted initial value.
+                // Ask Ghidra to handle this function rather than guessing.
+                for i in size {
+                    let c = mem.cells.get(base + i);
+                    if !c || c.size == 0 { mem.missing_ram = true; return; }
+                }
+            }
+            write(mem, op.b.id, v);
+        }
+        return;
+    }
+    if !symbolic(addr) {
+        if op.code == 2 { write(mem, op.b.id, Value { .. }); }
+        return;
+    }
+    if addr.kind == STACK { reference(frame, mem, words, ins, pc, addr.bits); }
+    if op.code == 2 {
+        var v = load(mem, memory_key(addr), size, 0);
+        if numeric(v) && (v.bits == 0 || v.bits == 0xffffffffffffffff) {
+            v = Value { .. };
+        }
+        write(mem, op.b.id, v);
+    } else {
+        let v = read(mem, op.b);
+        store(mem, memory_key(addr), size, 0, v);
+    }
+}
+
+// Ghidra permits two identical prototypes before comparing instruction bytes.
+// The counters belong to a single fallthrough trace, not to the entire function.
+struct Run { prototype: i32 = -1, hash: i32 = 0, count: i32 = 0 }
+
+fn excessive(run: Run&, ins: Instruction) -> bool {
+    if run.prototype != ins.prototype {
+        run.prototype = ins.prototype;
+        run.hash = 0;
+        run.count = 0;
+    } else if run.hash == 0 {
+        run.hash = -1;
+    } else if run.hash == -1 || run.hash == ins.byte_hash {
+        run.hash = ins.byte_hash;
+        run.count++;
+    } else {
+        run.hash = 0;
+        run.count = 0;
+    }
+    return run.count > 100;
+}
+
+fn walk(words: const i32[:], code: Instruction[:], ops: Op[:], entry: i32, sp: i32,
+        mem: Memory&, frame: Frame&, depths: i32[:]) -> bool {
+    var visited: bool[>..] = [];
+    visited.resize(code.len, false);
+    var edges = dictionary<i64, bool> {};
+    var pending: Flow[>..<] = [];
+    fork(pending, mem, -1, entry, -1, -1);
+    var epoch: i32 = 0;
+    var fuel = 10000 + ops.len * 64;
+    while pending.len > 0 {
+        let flow = pending.pop();
+        restore(mem, flow.mark);
+        mem.saving = pending.len != 0;
+        var pc = flow.pc;
+        let edge = (pc as i64 << 32) + flow.source + 1;
+        if !edges.insert(edge, true) { continue; }
+        var extra = flow.extra;
+        if visited[pc] && extra < 0 { extra = 0; }
+        var first = true;
+        var run = Run {};
+        while pc >= 0 {
+            let ins = code[pc];
+            if (frame.flags & 32) != 0 && excessive(run, ins) { break; }
+            if !visited[pc] { extra = -1; }
+            epoch++;
+            var at = ins.first;
+            mem.epoch = epoch;
+            if first && flow.resume >= 0 {
+                at = flow.resume;
+                mem.epoch = flow.epoch;
+            }
+            if depths.len != 0 {
+                let ptr = read(mem, Input { sp });
+                if ptr.kind == STACK { depths[pc] = signed(ptr.bits, width(sp)) as! i32; }
+            }
+            var next = ins.next;
+            fuel--;
+            if fuel < 0 { return false; }
+            while at < ins.end {
+                fuel--;
+                if fuel < 0 || mem.trail.len > 1000000 { return false; }
+                let op = ops[at];
+                at++;
+                if op.code == 2 || op.code == 3 {
+                    access(mem, frame, words, pc, ins, op);
+                    if mem.missing_ram { return false; }
+                } else if op.code == 4 || op.code == 5 {
+                    let cond = read(mem, op.a);
+                    let taken = op.code == 4 || (numeric(cond) && cond.bits != 0);
+                    if op.data == 1 {
+                        // Relative branches address P-code operations within this instruction.
+                        if op.dest <= 0 {
+                            if op.code == 4 { break; }
+                            continue;
+                        }
+                        let target = min(ins.end, at - 1 + op.dest);
+                        if op.code == 5 {
+                            fork(pending, mem, pc, pc, if taken { at } else { target }, extra);
+                        }
+                        if taken { at = target; }
+                    } else {
+                        if taken && op.code == 5 { fork(pending, mem, pc, pc, at, extra); }
+                        fork(pending, mem, pc, op.dest, -1, extra);
+                        if taken { next = -1; break; }
+                    }
+                } else if op.code == 6 {
+                    for i in words[op.data] {
+                        fork(pending, mem, pc, words[op.data + 1 + i], -1, extra);
+                    }
+                } else if op.code == 7 || op.code == 8 {
+                    call(mem, sp, words, op);
+                } else if op.dest != 0 {
+                    let a = read(mem, op.a);
+                    let b = read(mem, op.b);
+                    let same = op.a.id > 0 && op.a.id == op.b.id;
+                    let v = calculate(op.code, a, b, width(op.a.id), width(op.dest), width(sp), same);
+                    write(mem, op.dest, v);
+                }
+            }
+            if ins.lea != 0 && ins.count > 0 {
+                let v = read(mem, Input { ins.lea });
+                if v.kind == STACK { record(frame, pc, 0, v.bits, ins.access, words[ins.operands]); }
+            }
+            // Match SymbolicPropogator's short follow-through on re-entered paths.
+            if visited[pc] && !first {
+                extra++;
+                if extra >= 16 || (ins.flags & 2) != 0 { break; }
+            }
+            visited[pc] = true;
+            first = false;
+            pc = next;
+        }
+    }
+    return true;
+}
+
+fn analyze(words: const i32[:], result: i32[>..]&) {
+    var r = Reader { words, 0 };
+    let flags = r.word();
+    let sp = r.word();
+    let boundary = r.word();
+    let entry = r.word();
+    let count = r.word();
+    var slots: Slot[>..<] = [];
+    var refs: Reference[>..] = [];
+    var seen = dictionary<i64, i32> {};
+    let old = r.word();
+    for i in old {
+        let offset = r.word();
+        let size = r.word();
+        merge(slots, Slot { offset, if size < 0 { -size } else { size }, size < 0, i });
+    }
+    var cells = dictionary<i64, Cell> {};
+    var trail: Change[>..<] = [];
+    var callees = dictionary<u64, i64> {};
+    var pages = dictionary<u64, i64> {};
+    var mem = Memory { (flags & 8) != 0, 0, false, 0x30000000, cells, trail, callees, pages };
+    write(mem, sp, Value { 0, STACK });
+    let context = r.word();
+    for i in context {
+        let id = r.word();
+        write(mem, id, number(r.wide()));
+    }
+    var code: Instruction[>..] = [];
+    var ops: Op[>..] = [];
+    instructions(r, count, (flags & 32) != 0, code, ops);
+    mem.ram_min = r.wide();
+    mem.ram_max = r.wide();
+    let initial = r.word();
+    for i in initial {
+        let id = r.word();
+        let arg = r.input();
+        write(mem, id, read(mem, arg));
+    }
+    let mapped = r.word();
+    for i in mapped {
+        let address = r.wide();
+        let page = r.word();
+        pages.insert(address, 0x200000 + (page as i64 << 12));
+    }
+    let targets = r.word();
+    for i in targets {
+        let address = r.wide();
+        callees.insert(address, r.at);
+        r.at += 3;
+        let killed = r.word();
+        r.at += killed;
+    }
+    if r.at != words.len { abort("bad instruction packet"); }
+    var frame = Frame { flags, boundary, width(sp), refs, slots, seen };
+    var depths: i32[>..] = [];
+    if (flags & 16) != 0 { depths.resize(count, 2147483647); }
+    // Isolate the reader's borrowed slice from the mutable state passed to walk.
+    var payload: i32[>..] = [];
+    payload.append(words);
+    if !walk(payload, code, ops, entry, sp, mem, frame, depths) {
+        result.append([if mem.missing_ram { 2 } else { 1 }, 0, 0, 0]);
+        return;
+    }
+    result.append([0, refs.len as i32, slots.len as i32, depths.len as i32]);
+    for ref in refs { result.append([ref.pc, ref.operand, ref.offset]); }
+    for slot in slots {
+        result.append([slot.offset, slot.size, if slot.parameter { 1 } else { 0 }, slot.original]);
+    }
+    result.append(depths);
+}

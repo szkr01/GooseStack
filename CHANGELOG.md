@@ -1,8 +1,24 @@
 # Changelog
 
-## [Unreleased] - 2026-12-15
+## [Unreleased]
 
 ### Added
 
 - Initial repository and Ghidra extension build configuration.
 - Project goals, architecture and correctness/performance evaluation criteria.
+- Installable GooseStack function analyzer with Stack-compatible options and protected-variable handling.
+- Parallel Goose engine for P-code flow, stack memory, call effects, operand references and frame layout.
+- Packaged-extension comparisons against Ghidra Stack, including depth traces and timed rollback trials.
+- Windows and Linux x86-64 builds, a headless analyzer switch and a multi-batch benchmark.
+
+### Changed
+
+- Limit each distribution to the analyzer, native engine, source archive, switch script and documentation.
+- Report unsupported functions and use stock analysis for dependencies involving inline functions.
+
+### Fixed
+
+- Preserve undefined variable types and reject stack slots crossing offset zero before merging.
+- Track concrete memory aliases, indirect imports, register widths and repeated-instruction limits.
+- Finish each function before honoring cancellation, and reject malformed native replies before write-back.
+- Keep Stack enabled when the native engine is unavailable and support Windows PowerShell 5.1 setup.

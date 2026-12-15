@@ -1,29 +1,64 @@
 # GooseStack
 
-A Ghidra extension that replaces the standard Stack analyzer with a native stack analysis engine written in [Goose](https://github.com/aardappel/goose).
-
-## Goals
-
-- Preserve Ghidra-compatible stack references, local variables, parameters and stack-depth results.
-- Reduce analysis time through compact data structures and parallel analysis of functions while respecting call dependencies.
-- Extract analysis inputs from Ghidra in batches, compute independently of its database and write results back in batches.
-- Distribute as an installable Ghidra extension without modifying the Ghidra installation.
-- Measure correctness and performance against the stock Stack analyzer on identical binaries.
-
-## Design
-
-The Java analyzer will extract P-code, control-flow and calling-convention data. The Goose engine will analyze the data and return results through a native interface. Java will apply the results to Ghidra. The stock analyzer can be disabled using Ghidra's analysis options.
+GooseStack is an opt-in replacement for Ghidra 12.1.4 PUBLIC's **Stack** function analyzer. It uses a parallel [Goose](https://github.com/aardappel/goose) engine to recover stack references, local variables and parameters. It does not replace the decompiler or modify the Ghidra installation.
 
 ## Build
 
-Set `GHIDRA_INSTALL_DIR` to the root of a Ghidra installation and use the Gradle/JDK versions required by that installation.
+Build on the host that will run Ghidra. Each ZIP contains one native engine, for Windows x86-64 or Linux x86-64. The target binary can use a different architecture.
+
+The tested toolchain is JDK 21, Gradle 8.14.2, Goose v2026.3 and GCC (MinGW-w64 on Windows). Set `JAVA_HOME` to your JDK, put Java, Gradle and GCC on `PATH`, and set `GHIDRA_INSTALL_DIR` to the extracted Ghidra directory.
+
+On Windows, install the pinned Goose compiler under `.tools` and build:
 
 ```powershell
-gradle -PGHIDRA_INSTALL_DIR="C:\path\to\ghidra" buildExtension
+$env:GHIDRA_INSTALL_DIR = 'C:\path\to\ghidra_12.1.4_PUBLIC'
+powershell -NoProfile -ExecutionPolicy Bypass -File tools/bootstrap.ps1
+gradle buildExtension
 ```
 
-## Status
+Alternatively, set `GOOSE` to the compiler executable or put `goose` on `PATH`. On Linux:
 
-Bootstrap only. The analyzer and native engine are not implemented yet; no performance claims have been validated.
+```sh
+export GHIDRA_INSTALL_DIR=/path/to/ghidra_12.1.4_PUBLIC
+export GOOSE=/path/to/goose
+gradle buildExtension
+```
 
-See [CHANGELOG.md](CHANGELOG.md) for development history.
+The ZIP is in `dist/`. The installed extension does not need Goose or GCC.
+
+## Use
+
+1. In the Ghidra project window, open **File > Install Extensions**, choose **+**, select the ZIP and restart Ghidra.
+2. Import a fresh binary. In **Auto Analyze**, disable **Stack** and enable **GooseStack**. GooseStack is off by default.
+3. Choose **Create Local Variables** (default on), **Create Param Variables** (default off) and **Max Threads** (default 2, range 1–64).
+
+For headless analysis, add `-preScript UseGooseStack.java` to the installed host's `analyzeHeadless` command. The script checks for a usable engine before changing options and copies the three Stack options when switching to GooseStack.
+
+To switch back, turn GooseStack off and Stack on. Changing analyzers does not undo existing references or variables. Use a fresh import or the rollback comparison below to compare results.
+
+## Compatibility
+
+Java collects function P-code, control flow, memory and calling conventions in batches. The native process analyzes functions in parallel without accessing the program database. Java validates each reply before applying it, and observes cancellation between function updates.
+
+Like Stack, GooseStack skips thunks and functions whose stack variables already have references. Unsupported functions (for example, delay slots, overlays, unresolved memory inputs or size limits) use Ghidra's stack command. If the program contains an inline function, the entire selection uses the stock analyzer because caller analysis can update callee references. The analysis log reports these compatibility paths. Native process errors and invalid replies are failures, not reasons to silently switch engines.
+
+## Verify and benchmark
+
+```sh
+gradle check -Pdepths
+gradle compareStack -Pworkload -Pdepths -Prounds=7 -Pworkers=2
+gradle compareStack -Pbinary=/path/to/binary -Pflags=1 -Pdepths -Prounds=7 -Pworkers=2
+```
+
+- `check` tests the packaged extension on x86, x86-64, ARM, AArch64 and PowerPC fixtures with all four variable-creation settings. It also exercises cancellation and malformed replies.
+- `-Pworkload` builds a synthetic 1,201-function DLL or shared object. Use `-Pbinary` instead for your own file. `-Pflags` selects references only (0), locals (1), parameters (2) or both (3).
+- Each trial runs both analyzers on the same program, rolling back the database after each pass. The comparison checks references, variables, frame metadata and stack-depth overrides. `-Pdepths` also compares instruction-level stack depths and reports skipped functions.
+- Timings cover the analyzer pass, not import or total auto analysis. The harness discards a warm-up pair, alternates execution order and reports medians. Native process startup can outweigh the savings on small inputs.
+
+On Windows, the following smoke test installs the ZIP in isolated settings and runs `analyzeHeadless` on `where.exe` by default:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File tools/smoke.ps1
+```
+
+See [CHANGELOG.md](CHANGELOG.md) and [third-party notices](THIRD_PARTY.md).
