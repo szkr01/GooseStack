@@ -11,6 +11,8 @@
 
 - Track all decoded delay slots, including terminal delays outside the function body, and raise the instruction ceiling to 262,144.
 - Report differences from large comparison runs without quadratic list scans.
+- Resolve larger calculated RAM tables within bounded native retries.
+- Avoid redundant variable conflict scans for disjoint additions to empty stack frames.
 
 ### Fixed
 

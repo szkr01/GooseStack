@@ -9,8 +9,8 @@ import ghidra.util.task.TaskMonitor;
 
 /** Fill calculated RAM reads from Ghidra, without copying its address space to the engine. */
 final class ResolveMemory {
-    private static final int MAX_PASSES = 8;
-    private static final int MAX_REQUESTS_PER_JOB = 512;
+    private static final int MAX_PASSES = 16;
+    private static final int MAX_REQUESTS_PER_JOB = 4096;
 
     static WriteBack.Result[] run(NativeBatch.Session session, Snapshot snapshot, Packet first,
             List<Snapshot.Job> jobs, int workers, TaskMonitor monitor)

@@ -132,7 +132,7 @@ fn access(mem: Memory&, frame: Frame&, words: const i32[:], code: Instruction[:]
                     if prior == probe { seen = true; break; }
                 }
                 if !seen {
-                    if budget.probes.len == 128 { budget.probe_limit = true; }
+                    if budget.probes.len == 512 { budget.probe_limit = true; }
                     else { budget.probes.push(probe); }
                 }
             }

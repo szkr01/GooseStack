@@ -18,6 +18,7 @@ import ghidra.util.task.TaskMonitor;
 
 /** Validate a complete reply before allowing the first edit. Ghidra owns types and storage. */
 final class WriteBack {
+    private static final int MAX_PROBES_PER_REPLY = 512;
     record Ref(Instruction instruction, int operand, int offset) {}
     record Slot(int offset, DataType type, boolean parameter) {}
     record Probe(int space, long address, int width) {}
@@ -52,7 +53,7 @@ final class WriteBack {
                     ? 0 : jobs.get(id).instructions().size())) ||
                 n * (status == 2 ? 16L : 12L) + m * 16L + d * 4L > data.remaining() ||
                 (status != 0 && ((status < 1 || status > 3) || m != 0 || d != 0 ||
-                    (status == 2 ? n < 1 || n > 128 : n != 0)))) {
+                    (status == 2 ? n < 1 || n > MAX_PROBES_PER_REPLY : n != 0)))) {
                 throw new IOException("Invalid function result");
             }
             if (status == 2) {
@@ -174,6 +175,9 @@ final class WriteBack {
         }
         var conflicts = new VariableStorageConflicts(proposed, locked, false, TaskMonitor.DUMMY);
         try {
+            boolean emptyFrame = replaceable.isEmpty() && locked.stream().noneMatch(Variable::hasStackStorage)
+                && proposed.stream().noneMatch(v -> v instanceof Parameter);
+            long appendedEnd = Long.MIN_VALUE;
             if (signature != SourceType.USER_DEFINED && signature != SourceType.IMPORTED) {
                 parameters(f, proposed, conflicts);
             }
@@ -187,8 +191,14 @@ final class WriteBack {
                     }
                 }
                 try {
-                    VariableUtilities.checkVariableConflict(f, null, v.getVariableStorage(), false);
+                    // Locals are received in offset order. In an initially empty
+                    // stack frame a disjoint append cannot conflict with earlier
+                    // entries, so avoid scanning all variables twice.
+                    if (!emptyFrame || v.getStackOffset() < appendedEnd) {
+                        VariableUtilities.checkVariableConflict(f, null, v.getVariableStorage(), false);
+                    }
                     f.addLocalVariable(v, SourceType.DEFAULT);
+                    appendedEnd = Math.max(appendedEnd, (long) v.getStackOffset() + v.getLength());
                 }
                 catch (InvalidInputException | DuplicateNameException e) {
                     Msg.debug(WriteBack.class, e.getMessage());
