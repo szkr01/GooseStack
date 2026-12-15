@@ -315,7 +315,8 @@ fn walk(words: const i32[:], code: Instruction[:], ops: Op[:], entry: i32, sp: i
                         if !numeric(read(mem, arguments.input())) { ready = false; break; }
                     }
                     if !ready {
-                        write(mem, op.dest, Value { .. });
+                        let segment = read(mem, op.a);
+                        write(mem, op.dest, if symbolic(segment) { segment } else { Value { .. } });
                         at = ins.first + op.raw_fall;
                     }
                 } else if op.dest != 0 {

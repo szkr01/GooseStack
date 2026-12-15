@@ -610,6 +610,7 @@ final class Snapshot {
             if (guard != null) {
                 out.put(storage(op.getOutput()));
                 out.put(guard.end());
+                input(out, guard.symbolicFallback());
                 out.put(guard.arguments().size());
                 for (Varnode argument : guard.arguments()) {
                     input(out, argument);

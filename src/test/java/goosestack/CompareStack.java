@@ -129,6 +129,13 @@ public final class CompareStack {
                 // sample11 calls the inlined sample4 through a known register value.
                 "b80014000083ec10ffd08944240883c410c3"
             });
+            fixtures("x86:LE:16:Real Mode", null, workers, new String[] {
+                "5589e583ec088946fc8b46fc89ec5dc3",
+                "5589e58946fe8b46fe5dc3"
+            });
+            fixtures("x86:LE:16:Protected Mode", null, workers, new String[] {
+                "5589e583ec088946fc8b46fc89ec5dc3"
+            });
             fixtures(ProgramBuilder._AARCH64, null, workers, new String[] {
                 "ff8300d1e00b00f9e10b40f9ff830091c0035fd6",
                 "fd7bbea9fd030091e00f00f9e10f40f9fd7bc2a8c0035fd6"
@@ -283,7 +290,8 @@ public final class CompareStack {
                         else {
                             check(expected, actual);
                             var stats = ((GooseStackAnalyzer) analyzer).statistics();
-                            int skip = language.startsWith("x86:") ? 1 : 0;
+                            int skip = language.equals(ProgramBuilder._X64) || language.equals(ProgramBuilder._X86)
+                                ? 1 : 0;
                             require(stats.nativeFunctions() == bytes.length - skip &&
                                 stats.skipped() == skip && stats.fallback().isEmpty(),
                                 "unexpected fallback or skip " + stats);

@@ -13,7 +13,7 @@ final class Injection {
         Map<PcodeOp, Integer> returnEnds, Map<PcodeOp, Guard> guards,
         Map<PcodeOp, List<ComputedFixup>> computed, Set<PcodeOp> commits) {}
     record ComputedFixup(Address target, int start) {}
-    record Guard(List<Varnode> arguments, int end) {}
+    record Guard(List<Varnode> arguments, int end, Varnode symbolicFallback) {}
     record Resume(int fallthrough, int taken) {}
     private record Branch(int output, int target, PcodeOp op) {}
 
@@ -184,6 +184,7 @@ final class Injection {
                         output.add(op);
                         continue;
                     }
+                    boolean segment = payload instanceof InjectPayloadSegment;
                     List<Varnode> arguments = new ArrayList<>(op.getNumInputs() - 1);
                     List<Varnode> dynamic = new ArrayList<>();
                     List<PcodeOp> copies = new ArrayList<>();
@@ -193,7 +194,7 @@ final class Injection {
                             arguments.add(value);
                         }
                         else {
-                            if (payload.getClass() != InjectPayloadCallother.class ||
+                            if ((!segment && payload.getClass() != InjectPayloadCallother.class) ||
                                 value.getSize() < 1 || value.getSize() > 255 || scratchAt[0] >= 0x400000) {
                                 throw new Snapshot.Unsupported("dynamic compiler userop");
                             }
@@ -220,7 +221,9 @@ final class Injection {
                         scratchAt, activeFixups, depth + 1);
                     stockOrigin = index + 1 - replacement.length;
                     if (!dynamic.isEmpty()) {
-                        guards.put(op, new Guard(List.copyOf(dynamic), output.size()));
+                        Varnode symbolicFallback = segment && op.getNumInputs() == 3 &&
+                            program.getRegister(op.getInput(1)) != null ? op.getInput(2) : null;
+                        guards.put(op, new Guard(List.copyOf(dynamic), output.size(), symbolicFallback));
                     }
                 }
                 case PcodeOp.BRANCH, PcodeOp.CBRANCH -> {
@@ -292,6 +295,9 @@ final class Injection {
         // These incidental, self-copy mode markers have no stack effect.
         if (modeMarkerIsNoop && name.equals("setISAMode")) {
             return null;
+        }
+        if (name.equals("segment")) {
+            return library.getPayload(InjectPayload.EXECUTABLEPCODE_TYPE, "segment_pcode");
         }
         return library.getPayload(InjectPayload.CALLOTHERFIXUP_TYPE, name);
     }

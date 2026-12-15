@@ -5,6 +5,7 @@
 ### Added
 
 - Dispatch branched compiler fixups for resolved computed calls and imports.
+- Follow segmented memory for x86 16-bit real and protected mode, including symbolic stack offsets.
 
 ### Changed
 

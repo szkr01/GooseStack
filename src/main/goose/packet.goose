@@ -108,6 +108,7 @@ fn instructions(r: Reader&, n: i32, flags: i32, code: Instruction[>..]&, ops: Op
                     op.dest = r.word();
                     if (tag & 1024) != 0 {
                         op.raw_fall = r.word();
+                        op.a = r.input();
                         op.guard_count = r.word();
                         op.data = r.at;
                         for k in op.guard_count { r.input(); }
