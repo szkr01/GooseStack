@@ -90,7 +90,9 @@ final class WriteBack {
             long previous = (long) Integer.MIN_VALUE - 1;
             for (int i = 0; i < m; i++) {
                 int offset = data.getInt(), size = data.getInt(), kind = data.getInt(), original = data.getInt();
-                if (offset <= previous || !Snapshot.inRange(offset) || size < 0 || size > 131072 ||
+                if (offset <= previous ||
+                    (!Snapshot.inRange(offset) && !job.inheritedOffsets().contains(offset)) ||
+                    size < 0 || size > 262144 ||
                         (offset < 0 && offset + size > 0) || kind < 0 || kind > 1 ||
                         original < -1 || original >= job.existing().size()) {
                     throw new IOException("Invalid stack variable");

@@ -28,7 +28,7 @@ final class Snapshot {
     }
 
     record Job(Function function, List<Instruction> instructions, List<Variable> existing, int flags,
-            boolean inlineScope) {}
+            boolean inlineScope, Set<Integer> inheritedOffsets) {}
 
     private final Program program;
     private final Register sp;
@@ -56,6 +56,7 @@ final class Snapshot {
     private final Map<Address, Integer> inlineEntries = new HashMap<>();
     private boolean loadsPointers;
     private boolean inGuardedInstruction;
+    private Set<Integer> inheritedOffsets;
 
     Snapshot(Program program, boolean locals, boolean params) {
         this(program, locals, params, false);
@@ -290,6 +291,7 @@ final class Snapshot {
         pointers.clear();
         loadsPointers = false;
         inGuardedInstruction = false;
+        inheritedOffsets = null;
         if (sp == null || sp.getBitLength() > 64 || defaultModel == null ||
                 !program.getLanguage().supportsPcode()) {
             throw new Unsupported("language");
@@ -348,9 +350,10 @@ final class Snapshot {
         List<Variable> existing = new ArrayList<>();
         for (Variable v : stack) {
             if (!WriteBack.protectedVariable(v)) {
-                if (!inRange(v.getStackOffset()) || v.getLength() > 65536) {
-                    throw new Unsupported("unusual existing slot");
+                if (v.getLength() > 131072) {
+                    throw new Unsupported("oversized existing slot");
                 }
+                inheritOffset(v.getStackOffset());
                 existing.add(v);
                 out.put(v.getStackOffset());
                 out.put(v instanceof Parameter ? -v.getLength() : v.getLength());
@@ -493,7 +496,17 @@ final class Snapshot {
             }
         }
         out.set(table, targets);
-        return new Job(f, code, existing, jobFlags, inlineScope);
+        return new Job(f, code, existing, jobFlags, inlineScope,
+            inheritedOffsets == null ? Set.of() : Set.copyOf(inheritedOffsets));
+    }
+
+    private void inheritOffset(int offset) {
+        if (!inRange(offset)) {
+            if (inheritedOffsets == null) {
+                inheritedOffsets = new HashSet<>();
+            }
+            inheritedOffsets.add(offset);
+        }
     }
 
     static boolean inRange(int offset) {
@@ -549,10 +562,12 @@ final class Snapshot {
             }
             else if (ref instanceof StackReference sr &&
                     program.getReferenceManager().getReferencedVariable(ref) == null) {
-                if (!inRange(sr.getStackOffset())) {
-                    throw new Unsupported("unusual existing reference");
+                int prior = sr.getStackOffset();
+                if (prior == NO_REFERENCE || prior == BLOCKED) {
+                    throw new Unsupported("sentinel-valued existing reference");
                 }
-                out.put(sr.getStackOffset());
+                inheritOffset(prior);
+                out.put(prior);
             }
             else {
                 out.put(ref == null ? NO_REFERENCE : BLOCKED);

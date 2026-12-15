@@ -100,7 +100,10 @@ public final class CompareStack {
                 "b9f05f00004883c1100fb611488d04948948f8c3",
                 // Compiler injection of RDPMC with known or unknown ECX.
                 "4883ec20b9080000000f338b4424104883c430c3",
-                "4883ec200f338b4424104883c430c3"
+                "4883ec200f338b4424104883c430c3",
+                // Previously declared outlying slots and stack-reference offsets.
+                "48894424e8c3",
+                "48894424e8c3"
             });
             fixtures(ProgramBuilder._X86, "windows", workers, new String[] {
                 "5589e583ec108b45088945fc8b45fcc9c3",
@@ -238,6 +241,14 @@ public final class CompareStack {
                         SourceType.DEFAULT);
                     DataType array = new ArrayDataType(Undefined1DataType.dataType, 4, 1);
                     f.addLocalVariable(new LocalVariableImpl(null, array, -16, p), SourceType.DEFAULT);
+                }
+                if (language.equals(ProgramBuilder._X64) && i == 39) {
+                    f.addLocalVariable(new LocalVariableImpl("far", Undefined4DataType.dataType, -0x20000, p),
+                        SourceType.DEFAULT);
+                }
+                if (language.equals(ProgramBuilder._X64) && i == 40) {
+                    p.getReferenceManager().addStackReference(start, 0, -0x20000, RefType.WRITE,
+                        SourceType.USER_DEFINED);
                 }
                 if (language.equals(ProgramBuilder._X64) && i == 14) {
                     f.setThunkedFunction(p.getFunctionManager().getFunctionAt(start.getNewAddress(0x1100)));

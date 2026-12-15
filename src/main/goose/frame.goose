@@ -61,7 +61,7 @@ fn merge(slots: Slot[>..<]&, next: Slot) {
     }
     // The intersecting candidates were already removed before Ghidra rejected
     // the combined variable. A later, narrower access must see the empty range.
-    if start < 0 && start + length > 0 {
+    if start < 0 && (start as i64) + length > 0 {
         for i in first + 1..slots.len { slots[i - 1] = slots[i]; }
         slots.pop();
         return;
