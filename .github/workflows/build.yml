@@ -1,0 +1,139 @@
+name: Build and test
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Test and package (${{ matrix.platform }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            platform: linux-x86_64
+          - runner: windows-2022
+            platform: windows-x86_64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-java@0f481fcb613427c0f801b606911222b5b6f3083a # v5.5.0
+        with:
+          java-version: '21'
+          distribution: temurin
+
+      - uses: gradle/actions/setup-gradle@4d9f0ba0025fe599b4ebab900eb7f3a1d93ef4c2 # v5.0.0
+        with:
+          gradle-version: '8.14.2'
+          cache-disabled: true
+
+      - name: Install MinGW-w64
+        if: runner.os == 'Windows'
+        id: msys2
+        uses: msys2/setup-msys2@40677d36a502eb2cf0fb808cc9dec31bf6152638 # v2.28.0
+        with:
+          msystem: MINGW64
+          update: true
+          install: mingw-w64-x86_64-gcc
+
+      - name: Select MinGW-w64
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          MSYS2_ROOT: ${{ steps.msys2.outputs.msys2-location }}
+        run: |
+          $bin = Join-Path $env:MSYS2_ROOT 'mingw64/bin'
+          if (-not (Test-Path (Join-Path $bin 'gcc.exe'))) { throw 'Missing MinGW-w64 gcc' }
+          $bin >> $env:GITHUB_PATH
+
+      - name: Install verified Ghidra and Goose
+        shell: pwsh
+        run: ./tools/ci-toolchain.ps1
+
+      - name: Compare the extension with built-in Stack
+        shell: pwsh
+        run: gradle --no-daemon check -Pdepths -Pworkers=4
+
+      - name: Exercise headless Auto Analyze on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./tools/smoke.ps1
+
+      - name: Exercise headless Auto Analyze on Linux
+        if: runner.os == 'Linux'
+        shell: bash
+        run: bash tools/smoke.sh
+
+      - name: Prepare verified distribution
+        shell: pwsh
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          $files = @(Get-ChildItem -LiteralPath dist -Filter '*_GooseStack.zip' -File)
+          if ($files.Count -ne 1) { throw "Expected one extension ZIP, found $($files.Count)" }
+          $name = "GooseStack-Ghidra-12.1.4-$env:PLATFORM.zip"
+          New-Item -ItemType Directory release | Out-Null
+          Copy-Item -LiteralPath $files[0].FullName (Join-Path release $name)
+          $sha = (Get-FileHash -Algorithm SHA256 (Join-Path release $name)).Hash.ToLowerInvariant()
+          "$sha  $name" | Set-Content -Encoding ascii "release/SHA256-$env:PLATFORM.txt"
+
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: GooseStack-${{ matrix.platform }}
+          path: release/*
+          if-no-files-found: error
+
+  release:
+    name: Publish verified ZIPs
+    needs: build
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Confirm the release commit is on main
+        shell: bash
+        run: git merge-base --is-ancestor "$GITHUB_SHA" origin/main
+
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          pattern: GooseStack-*
+          path: release
+          merge-multiple: true
+
+      - name: Check and publish both release assets
+        shell: bash
+        working-directory: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="$GITHUB_REF_NAME"
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]
+          sha256sum --check SHA256-linux-x86_64.txt SHA256-windows-x86_64.txt
+          cat SHA256-linux-x86_64.txt SHA256-windows-x86_64.txt > SHA256SUMS.txt
+          if [[ "$tag" == v0.* || "$tag" == *-* ]]; then
+            set -- --prerelease
+          else
+            set --
+          fi
+          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes \
+            "$@" GooseStack-Ghidra-12.1.4-{linux,windows}-x86_64.zip SHA256SUMS.txt

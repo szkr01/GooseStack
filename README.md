@@ -24,7 +24,7 @@ export GOOSE=/path/to/goose
 gradle buildExtension
 ```
 
-The ZIP is in `dist/`. The installed extension does not need Goose or GCC.
+The ZIP is in `dist/`. The installed extension does not need Goose or GCC. Pick the ZIP for your Ghidra host from [Releases](https://github.com/szkr01/GooseStack/releases) or a successful [Actions build](https://github.com/szkr01/GooseStack/actions).
 
 ## Use
 
