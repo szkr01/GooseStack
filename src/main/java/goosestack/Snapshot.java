@@ -452,7 +452,7 @@ final class Snapshot {
                     limit = limit == null ? view : limit.merge(view);
                 }
             }
-            out.put(limit == null ? 0 : 1);
+            out.put(space.getType() == AddressSpace.TYPE_CONSTANT ? 2 : limit == null ? 0 : 1);
             out.wide(limit == null ? 0 : limit.low());
             out.wide(limit == null ? 0 : limit.high());
         }
@@ -617,7 +617,7 @@ final class Snapshot {
                 case PcodeOp.LOAD, PcodeOp.STORE -> {
                     int spaceId = (int) op.getInput(0).getOffset();
                     var space = program.getAddressFactory().getAddressSpace(spaceId);
-                    if (space == null || !space.isMemorySpace()) {
+                    if (space == null || (!space.isMemorySpace() && space.getType() != AddressSpace.TYPE_CONSTANT)) {
                         throw new Unsupported("load/store in " +
                             (space == null ? "unregistered space " + spaceId : space.getName()));
                     }

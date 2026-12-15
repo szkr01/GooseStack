@@ -55,6 +55,7 @@ gradle compareStack -Pbinary=/path/to/binary -Pflags=1 -Pdepths -Prounds=7 -Pwor
 - To test inline analysis on a real binary, use `-Pinline=function1,function2`. The stock pass then uses a single worker for reproducible write ordering.
 - Each trial runs both analyzers on the same program, rolling back the database after each pass. The comparison checks references, variables, frame metadata and stack-depth overrides. `-Pdepths` also compares instruction-level stack depths and reports skipped functions.
 - For a large corpus, use `-PquickImport` to skip costly nonessential analyzers and `-Pheap=6g` to adjust the harness heap. Compare only runs prepared with the same options.
+- For a symbolized ELF that is too large for full Auto Analyze, run `bash tools/elf-symbol-ranges.sh /path/to/binary > ranges.tsv` and use `-PsymbolRanges=/path/to/ranges.tsv`. This disassembles and defines symbol ranges without otherwise auto-analyzing the program.
 - Timings cover the analyzer pass, not import or total auto analysis. The harness discards a warm-up pair, alternates execution order and reports medians. Native process startup can outweigh the savings on small inputs.
 
 On Windows, the following smoke test installs the ZIP in isolated settings and runs `analyzeHeadless` on `where.exe` by default:

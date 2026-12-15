@@ -21,7 +21,7 @@ fn byte_key(span: Span, index: i64) -> i64 {
 }
 struct RamPage { offset: u64 = 0, space: i32 = 0 }
 fn hash(key: RamPage) -> u64 { return hash(key.offset) ^ hash(key.space); }
-struct RamSpace { unit: u64, mask: u64, bounded: bool, low: u64, high: u64 }
+struct RamSpace { unit: u64, mask: u64, kind: i32, low: u64, high: u64 }
 struct MappedRegister { offset: u64, space: i32, size: i32 }
 fn hash(key: MappedRegister) -> u64 { return hash(key.offset) ^ hash(key.space) ^ hash(key.size); }
 struct Memory {

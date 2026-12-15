@@ -63,6 +63,12 @@ fn access(mem: Memory&, frame: Frame&, words: const i32[:], code: Instruction[:]
         let bounds = mem.addressing.get(space);
         guard bounds else { abort("unknown RAM space"); }
         let physical = (addr.bits & bounds.mask) * bounds.unit;
+        if bounds.kind == 2 {
+            // VarnodeContext reads a varnode in constant space as its own value;
+            // a write to such a node has no effect.
+            if op.code == 2 { write(mem, op.b.id, number(physical & mask(size))); }
+            return;
+        }
         if mem.mapped_registers.count > 0 {
             let token = mem.mapped_registers.get(MappedRegister { physical, space, size });
             if token {
@@ -83,7 +89,7 @@ fn access(mem: Memory&, frame: Frame&, words: const i32[:], code: Instruction[:]
             let v = read(mem, op.b);
             store_span(mem, span, size, 0, v);
         } else {
-            let check_missing = bounds.bounded && physical >= bounds.low && physical <= bounds.high;
+            let check_missing = bounds.kind == 1 && physical >= bounds.low && physical <= bounds.high;
             let v = ram_load(mem, span, size, check_missing);
             if mem.missing_ram {
                 mem.missing_ram = false;
@@ -325,7 +331,7 @@ fn analyze(words: const i32[:], result: i32[>..]&) {
     for i in spaces {
         let id = r.word();
         let unit = r.word() as u64;
-        addressing.insert(id, RamSpace { unit, r.wide(), r.word() != 0, r.wide(), r.wide() });
+        addressing.insert(id, RamSpace { unit, r.wide(), r.word(), r.wide(), r.wide() });
     }
     var mapped_registers = dictionary<MappedRegister, i32> {};
     let aliases = r.word();

@@ -32,5 +32,6 @@
 - Fetch calculated RAM inputs on demand and retry only the affected functions before writing back.
 - Separate concrete RAM by address space, honor word-addressed memory, and resolve overlay branches and image reads.
 - Keep mapped register reads and writes coherent across direct operands and calculated addresses, including AVR8.
+- Handle reads from SLEIGH constant space without treating them as process memory.
 - Finish each function before honoring cancellation, and reject malformed native replies before write-back.
 - Keep Stack enabled when the native engine is unavailable and support Windows PowerShell 5.1 setup.

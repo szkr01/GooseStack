@@ -156,7 +156,8 @@ public final class CompareStack {
                 benchmark(new File(args[1]), Integer.parseInt(args[2]), workers,
                     Integer.parseInt(args[4]), Boolean.parseBoolean(args[5]),
                     args.length > 6 && !args[6].isBlank() ? Set.of(args[6].split(",")) : Set.of(),
-                    args.length > 7 && Boolean.parseBoolean(args[7]));
+                    args.length > 7 && Boolean.parseBoolean(args[7]),
+                    args.length > 8 && !args[8].isBlank() ? new File(args[8]) : null);
             }
             finally {
                 GhidraScriptUtil.releaseBundleHostReference();
@@ -743,13 +744,13 @@ public final class CompareStack {
     }
 
     private static void benchmark(File binary, int rounds, int workers, int flags, boolean trace,
-            Set<String> inline, boolean quickImport) throws Exception {
+            Set<String> inline, boolean quickImport, File symbolRanges) throws Exception {
         require(binary.isFile() && rounds > 0, "Expected binary and positive trial count");
         Object consumer = new Object();
         try (var loaded = ProgramLoader.builder().source(binary).load()) {
             Program p = loaded.getPrimaryDomainObject(consumer);
             try {
-                benchmark(p, rounds, workers, flags, trace, inline, quickImport);
+                benchmark(p, rounds, workers, flags, trace, inline, quickImport, symbolRanges);
             }
             finally {
                 p.release(consumer);
@@ -758,7 +759,7 @@ public final class CompareStack {
     }
 
     private static void benchmark(Program p, int rounds, int workers, int flags, boolean trace,
-            Set<String> inline, boolean quickImport) throws Exception {
+            Set<String> inline, boolean quickImport, File symbolRanges) throws Exception {
         int setup = p.startTransaction("prepare");
         try {
             var manager = AutoAnalysisManager.getAnalysisManager(p);
@@ -776,7 +777,12 @@ public final class CompareStack {
                 }
                 System.out.println("Quick import: omitted decompiler, DWARF, signature and media analyzers");
             }
-            GhidraProject.analyze(p);
+            if (symbolRanges == null) {
+                GhidraProject.analyze(p);
+            }
+            else {
+                SymbolImport.apply(p, symbolRanges, MONITOR);
+            }
             Set<String> found = new HashSet<>();
             if (!inline.isEmpty()) {
                 for (Function f : p.getFunctionManager().getFunctions(true)) {
