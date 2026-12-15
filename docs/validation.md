@@ -34,6 +34,13 @@ or changed executable cannot leave a reusable process in the pool. The fixture
 checks reuse of the same process, isolation between leases, cancellation and
 idle exit on both build hosts.
 
+In a Windows test of 20 identical, one-instruction protocol exchanges, the
+median was 7.26 ms with a fresh process and 0.08 ms for an already running
+process. This isolates process startup and IPC; it is not a Stack or Auto
+Analyze benchmark. An 11-function x86-64 Windows input measured 52.42 ms in
+Stack and 29.08 ms in GooseStack (1.80x, seven measured pairs), with all 526
+instruction depths and database results matching.
+
 ## Real ELF examples
 
 The measurements in this section and the Windows scaling baseline are from
