@@ -96,7 +96,7 @@ public final class GooseStackAnalyzer extends AbstractAnalyzer {
             packet.put(workers);
             packet.put(0);
             while (jobs.size() + compatibility.size() < 1024 &&
-                    packet.size() < Packet.MAX_BYTES / 8 && (deferred != null || functions.hasNext())) {
+                    packet.size() < Packet.BATCH_WORDS && (deferred != null || functions.hasNext())) {
                 monitor.checkCancelled();
                 Function f = deferred != null ? deferred : functions.next();
                 deferred = null;
@@ -122,6 +122,12 @@ public final class GooseStackAnalyzer extends AbstractAnalyzer {
                 }
                 catch (Snapshot.Unsupported e) {
                     packet.truncate(pos);
+                    if (Packet.LIMIT.equals(e.getMessage()) && !jobs.isEmpty()) {
+                        // The function may fit in its own frame. Commit the
+                        // current batch before judging it unsupported.
+                        deferred = f;
+                        break;
+                    }
                     // An imported symbol may have a one-byte placeholder body.
                     // Stack cannot run a trace or update a frame without an
                     // entry instruction or any existing stack variables.

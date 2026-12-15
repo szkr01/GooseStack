@@ -48,8 +48,7 @@ instruction depths and database results matching.
 
 ## Real ELF examples
 
-The measurements in this section and the Windows scaling baseline are from
-`v0.1.0-beta.2`.
+The historical coreutils, GCC and JVM results below are from `v0.1.0-beta.2`.
 
 Debian Bookworm coreutils 9.1-1 **wc** and **sort** matched stock on all eight
 inputs, with no delegation and 1,563 natively analyzed functions. The full
@@ -81,28 +80,61 @@ by the JVM processor spec in Auto Analyze; when both analyzers were called
 explicitly, the three functions matched all 39 depths and four variables. Both
 produced zero stack references and GooseStack used no delegation.
 
-## Windows scaling baseline
+## Compiler-library and cross-architecture regressions
 
-The synthetic x86-64 fixture contained 1,201 functions. Each row is the median
-of seven alternating pairs after a warm-up, with locals enabled and parameter
-creation disabled. All 43,233 depths, 13,200 references and 6,002 variables
-matched. GooseStack analyzed all 1,201 functions with no delegation.
+At `f4fe4de`, seven previously differing functions from Debian's x86-64
+`libLLVM.so.19.1` matched all 8,382 instruction depths, 2,091 stack references
+and 272 variables. The ELF SHA-256 was
+`3523f50f635d2a1ea47518a392451f2854b92823ceaf1345fb806099dd1a3b8a`.
+The disassembly was guided by separate Debian symbols with the same build ID.
+Two memory-bounded ranges from the same library also matched across 14,285
+natively analyzed functions with no delegation: 2,100,045 depths, 361,157
+references and 91,987 variables. Neither result is a whole-library comparison.
+
+The same build matched Debian coreutils 9.1-1 `wc` and `sort` on AArch64,
+ARM hard-float, MIPS little-endian and PowerPC64 little-endian with quick import
+and both variable-creation options enabled. In total, 1,556 functions ran
+natively with no delegation; all 87,380 depths, 14,639 references and 5,684
+variables matched. These are Stack comparisons on the same imported databases,
+not full Auto Analyze comparisons.
+
+## Oversized functions
+
+The beta.4 test fixture contains one x86-64 function with 280,007
+instructions, above the previous 262,144-instruction ceiling. All depths,
+both stack references and the one local variable matched on Linux
+without delegation.
+
+```sh
+bash tools/oversized-fixture.sh build/samples/oversized.so
+bash tools/elf-symbol-ranges.sh build/samples/oversized.so > build/samples/oversized.tsv
+gradle compareStack -Pbinary=build/samples/oversized.so -PsymbolRanges=build/samples/oversized.tsv -Pdepths -Prounds=0 -Pheap=2200m
+```
+
+## Windows scaling
+
+The `f4fe4de` build ran the 1,201-function x86-64 fixture on a Windows host
+with 6 cores and 12 threads. Each row is the median of seven alternating
+pairs after a warm-up, with locals enabled and parameter creation disabled.
+All 43,233 depths and the full database snapshots matched at every worker
+count, with no delegation.
 
 | Workers | Stack | GooseStack | Ratio |
 | ---: | ---: | ---: | ---: |
-| 1 | 1,271.33 ms | 518.04 ms | 2.45x |
-| 2 | 2,674.07 ms | 609.35 ms | 4.39x |
-| 6 | 2,908.15 ms | 593.68 ms | 4.90x |
-| 12 | 2,766.14 ms | 533.68 ms | 5.18x |
+| 1 | 1,123.49 ms | 554.77 ms | 2.03x |
+| 2 | 2,150.55 ms | 529.47 ms | 4.06x |
+| 6 | 2,522.22 ms | 488.09 ms | 5.17x |
+| 12 | 2,619.66 ms | 491.88 ms | 5.33x |
 
-More workers did not improve GooseStack's time consistently on this input.
+Six and twelve workers had almost identical GooseStack times on this input.
+The higher ratio at twelve workers came from a slower Stack baseline.
 The ratio against Stack is not a statement about total Auto Analyze speed.
 The packaged Auto Analyze smoke tests separately passed on Windows (where.exe,
 906 stack references and 372 locals) and Linux (wc, 920 references and 257
 locals).
 
 The fixtures define tested coverage, not a proof of equivalence for every
-processor, compiler extension or database. Processor-specific dynamic payloads
-and target-dependent return mechanisms are examples of remaining compatibility
-paths. Unresolved inputs and resource limits are reported rather than quietly
+processor, compiler extension or database. The engine still reports
+unrepresentable delay slots, unresolved compiler or memory inputs, and resource
+limits rather than quietly
 accepting partial results.

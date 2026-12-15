@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.1.0-beta.4] - 2026-12-15
+
 ### Added
 
 - Resolve target-address-dependent return injections using the indirect destinations reached by the native trace.
@@ -15,6 +17,11 @@
 - Keep full-width symbolic memory displacements from aliasing 32-bit stack offsets.
 - Match Stock when bitwise masks encounter suspect register constants.
 - Preserve narrow symbolic register values across extending writes and later subregister reads.
+
+### Changed
+
+- Process larger native functions without packing control-flow edges into a fixed instruction-index range.
+- Place oversized functions in separate native frames instead of falling back because an earlier job occupied part of the frame.
 
 ## [0.1.0-beta.3] - 2026-12-15
 

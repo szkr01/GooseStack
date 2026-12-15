@@ -3,6 +3,10 @@ import frame;
 // A saved path owns a checkpoint in the undo log. Depth-first evaluation makes
 // restoration LIFO, so branches do not copy full register files or memory maps.
 struct Scope { region: i32, invocation: i32, depth: i32 }
+struct Edge { source: i32, target: i32, invocation: i32 }
+fn hash(key: Edge) -> u64 {
+    return hash((key.invocation as i64 << 32) + key.target) ^ hash(key.source);
+}
 struct Flow {
     source: i32, pc: i32, resume: i64, epoch: i32, mark: i64, extra: i32, scope: Scope,
     temp_start: i64, temp_count: i64
@@ -266,7 +270,7 @@ fn walk(words: const i32[:], code: Instruction[:], ops: Op[:], entry: i32, sp: i
     var inlineVisits = dictionary<i64, bool> {};
     var visited: bool[>..] = [];
     visited.resize(code.len, false);
-    var edges = dictionary<i64, bool> {};
+    var edges = dictionary<Edge, bool> {};
     var pending: Flow[>..<] = [];
     var saved: Change[>..<] = [];
     fork(pending, saved, mem, -1, entry, -1, -1, Scope { code[entry].region, 0, 0 });
@@ -286,9 +290,7 @@ fn walk(words: const i32[:], code: Instruction[:], ops: Op[:], entry: i32, sp: i
         var pc = flow.pc;
         let scope = flow.scope;
         if code[pc].region != scope.region { continue; }
-        // Each instruction index occupies 19 bits, including the -1 source.
-        let edge = (scope.invocation as i64 << 38) + (pc as i64 << 19) + flow.source + 1;
-        if !edges.insert(edge, true) { continue; }
+        if !edges.insert(Edge { flow.source, pc, scope.invocation }, true) { continue; }
         var extra = flow.extra;
         let isInline = scope.invocation != 0;
         let traceKey: i64 = scope.invocation as i64 << 32;

@@ -19,7 +19,9 @@ import ghidra.util.task.TaskMonitor;
 final class Snapshot {
     static final int NO_REFERENCE = Integer.MIN_VALUE;
     static final int BLOCKED = Integer.MAX_VALUE;
-    static final int MAX_INSTRUCTIONS = 1 << 18;
+    // Only a cheap early memory guard. The serialized frame size is the
+    // limiting resource for decoded functions and inlined bodies.
+    static final int MAX_INSTRUCTIONS = Packet.MAX_BYTES / 32;
     private static final int OPERANDS_ONLY = 8;
     private static final int MULTIPLE_VIEWS = 256;
 

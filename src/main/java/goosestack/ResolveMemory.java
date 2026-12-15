@@ -43,24 +43,35 @@ final class ResolveMemory {
                 if (total == old || total > MAX_REQUESTS_PER_JOB) {
                     continue;
                 }
-                if (!indices.isEmpty() && retry.size() >= Packet.MAX_BYTES / 8) {
+                if (!indices.isEmpty() && retry.size() >= Packet.BATCH_WORDS) {
                     update(session, retry, revised, indices, results, monitor);
                     retry = packet(workers);
                     revised.clear();
                     indices.clear();
                 }
-                int pos = retry.size();
-                try {
-                    retry.put(0);
-                    var function = jobs.get(id).function();
-                    var stack = function.getVariables(VariableFilter.STACK_VARIABLE_FILTER);
-                    revised.add(snapshot.write(retry, function, stack, monitor, probes, dynamic));
-                    retry.set(pos, retry.size() - pos - 1);
-                    indices.add(id);
-                    advanced = true;
-                }
-                catch (Snapshot.Unsupported e) {
-                    retry.truncate(pos);
+                var function = jobs.get(id).function();
+                var stack = function.getVariables(VariableFilter.STACK_VARIABLE_FILTER);
+                while (true) {
+                    int pos = retry.size();
+                    try {
+                        retry.put(0);
+                        revised.add(snapshot.write(retry, function, stack, monitor, probes, dynamic));
+                        retry.set(pos, retry.size() - pos - 1);
+                        indices.add(id);
+                        advanced = true;
+                        break;
+                    }
+                    catch (Snapshot.Unsupported e) {
+                        retry.truncate(pos);
+                        if (!Packet.LIMIT.equals(e.getMessage()) || indices.isEmpty()) {
+                            break;
+                        }
+                        update(session, retry, revised, indices, results, monitor);
+                        retry = packet(workers);
+                        revised.clear();
+                        indices.clear();
+                        // Retry the oversized job alone before falling back.
+                    }
                 }
             }
             if (!indices.isEmpty()) {
