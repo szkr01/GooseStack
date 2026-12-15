@@ -26,11 +26,12 @@ struct MappedRegister { offset: u64, space: i32, size: i32 }
 fn hash(key: MappedRegister) -> u64 { return hash(key.offset) ^ hash(key.space) ^ hash(key.size); }
 struct Memory {
     big: bool, epoch: i32, saving: bool, next_symbol: i32,
-    cells: dictionary<i64, Cell>&, trail: Change[>..<]&, callees: dictionary<u64, i64>&,
+    cells: dictionary<i64, Cell>&, trail: Change[>..<]&, temporary: Change[>..<]&,
+    callees: dictionary<u64, i64>&,
     pages: dictionary<RamPage, i64>&, page_addresses: const RamPage[:],
     addressing: dictionary<i32, RamSpace>&, mapped_registers: dictionary<MappedRegister, i32>&,
     ram_initial: dictionary<i64, Value>&, ram_bytes: dictionary<i64, u8>&,
-    missing_ram: bool = false
+    missing_ram: bool = false, track_temporary: bool = false
 }
 
 fn number(x: u64) -> Value { Value { x, NUMBER } }
@@ -83,6 +84,9 @@ fn store_span(mem: Memory&, span: Span, size: i32, epoch: i32, value: Value) {
         let key = byte_key(span, i);
         var cell .= mem.cells.get_or_insert(key, Cell { .. });
         if mem.saving { mem.trail.push(Change { key, cell }); }
+        if mem.track_temporary && (key >= 0 && key < 0x200000) {
+            mem.temporary.push(Change { key, cell });
+        }
         var v = value;
         if v.kind == NUMBER {
             let pos = if mem.big { size - i - 1 } else { i };

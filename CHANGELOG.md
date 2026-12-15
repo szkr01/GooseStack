@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Dispatch branched compiler fixups for resolved computed calls and imports.
+
 ### Changed
 
 - Track all decoded delay slots, including terminal delays outside the function body, and raise the instruction ceiling to 262,144.
@@ -10,6 +14,7 @@
 ### Fixed
 
 - Preserve existing outlying stack slots and references without extending the range for newly inferred references.
+- Match which register writes survive a resumed P-code branch after an injection.
 
 ## [0.1.0-beta.1] - 2026-12-15
 

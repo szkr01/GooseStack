@@ -3,15 +3,48 @@ import frame;
 // A saved path owns a checkpoint in the undo log. Depth-first evaluation makes
 // restoration LIFO, so branches do not copy full register files or memory maps.
 struct Scope { region: i32, invocation: i32, depth: i32 }
-struct Flow { source: i32, pc: i32, resume: i64, epoch: i32, mark: i64, extra: i32, scope: Scope }
+struct Flow {
+    source: i32, pc: i32, resume: i64, epoch: i32, mark: i64, extra: i32, scope: Scope,
+    temp_start: i64, temp_count: i64
+}
 
-fn fork(pending: Flow[>..<]&, mem: Memory&, source: i32, pc: i32, resume: i64, extra: i32, scope: Scope) {
+fn committed(mem: Memory&) {
+    mem.temporary.pop_n(mem.temporary.len);
+}
+
+fn fork(pending: Flow[>..<]&, saved: Change[>..<]&, mem: Memory&, source: i32, pc: i32,
+        resume: i64, extra: i32, scope: Scope) {
     if pc < 0 { return; }
-    pending.push(Flow { source, pc, resume, mem.epoch, mem.trail.len, extra, scope });
+    let temp_start = saved.len;
+    if resume >= 0 { saved.append(mem.temporary); }
+    pending.push(Flow { source, pc, resume, mem.epoch, mem.trail.len, extra, scope,
+        temp_start, saved.len - temp_start });
     mem.saving = true;
 }
 
 struct CallResult { inline_entry: i32 = -1, inject_return: bool = false }
+
+fn computed_fixup(mem: Memory&, words: const i32[:], op: Op) -> i32 {
+    if op.dispatch < 0 { return -1; }
+    let callee = read(mem, op.a);
+    let external = callee.kind == CALLEE;
+    if !external && !numeric(callee) { return -1; }
+    var address = callee.bits;
+    if external {
+        let at = callee.bits as i64;
+        var id = Reader { words, at + 4 + words[at + 3] };
+        address = id.wide();
+    }
+    var entries = Reader { words, op.dispatch };
+    let count = entries.word();
+    for i in count {
+        let ext = entries.word() != 0;
+        let target = entries.wide();
+        let start = entries.word();
+        if external == ext && address == target { return start; }
+    }
+    return -1;
+}
 
 fn call(mem: Memory&, sp: i32, words: const i32[:], op: Op) -> CallResult {
     let callee = read(mem, op.a);
@@ -157,11 +190,21 @@ fn walk(words: const i32[:], code: Instruction[:], ops: Op[:], entry: i32, sp: i
     visited.resize(code.len, false);
     var edges = dictionary<i64, bool> {};
     var pending: Flow[>..<] = [];
-    fork(pending, mem, -1, entry, -1, -1, Scope { code[entry].region, 0, 0 });
+    var saved: Change[>..<] = [];
+    fork(pending, saved, mem, -1, entry, -1, -1, Scope { code[entry].region, 0, 0 });
     while pending.len > 0 {
         let flow = pending.pop();
         restore(mem, flow.mark);
         mem.saving = pending.len != 0;
+        // Ghidra keeps instruction-local unique and memory writes in a saved
+        // P-code continuation but drops register writes not yet committed.
+        for i in flow.temp_count {
+            let change = saved[flow.temp_start + flow.temp_count - i - 1];
+            var cell .= mem.cells.get_or_insert(change.key, Cell { .. });
+            if mem.saving { mem.trail.push(Change { change.key, cell }); }
+            cell = change.old;
+        }
+        saved.pop_n(flow.temp_count);
         var pc = flow.pc;
         let scope = flow.scope;
         if code[pc].region != scope.region { continue; }
@@ -178,6 +221,8 @@ fn walk(words: const i32[:], code: Instruction[:], ops: Op[:], entry: i32, sp: i
         var run = Run {};
         while pc >= 0 && code[pc].region == scope.region {
             let ins = code[pc];
+            committed(mem);
+            mem.track_temporary = (ins.flags & 4) != 0;
             if (frame.flags & 32) != 0 && excessive(run, ins) { break; }
             let prior = if isInline { inlineVisits.contains(traceKey + pc) } else { visited[pc] };
             if !prior { extra = -1; }
@@ -200,7 +245,9 @@ fn walk(words: const i32[:], code: Instruction[:], ops: Op[:], entry: i32, sp: i
                 if fuel < 0 || mem.trail.len > 1000000 { return false; }
                 let op = ops[at];
                 at++;
-                if op.code == 2 || op.code == 3 {
+                if op.commit {
+                    committed(mem);
+                } else if op.code == 2 || op.code == 3 {
                     access(mem, frame, words, code, pc, op, budget);
                     if budget.probe_limit { return false; }
                 } else if op.code == 4 || op.code == 5 {
@@ -214,27 +261,35 @@ fn walk(words: const i32[:], code: Instruction[:], ops: Op[:], entry: i32, sp: i
                         }
                         let target = min(ins.end, at - 1 + op.dest);
                         if op.code == 5 {
+                            if target == ins.end { committed(mem); }
                             let resume = if taken {
                                 if op.raw_fall < 0 { at } else { ins.first + op.raw_fall }
                             } else {
                                 if op.raw_taken < 0 { target } else { ins.first + op.raw_taken }
                             };
-                            fork(pending, mem, pc, pc, resume, extra, scope);
+                            fork(pending, saved, mem, pc, pc, resume, extra, scope);
                         }
                         if taken { at = target; }
                     } else {
+                        committed(mem);
                         if taken && op.code == 5 {
                             let resume = if op.raw_fall < 0 { at } else { ins.first + op.raw_fall };
-                            fork(pending, mem, pc, pc, resume, extra, scope);
+                            fork(pending, saved, mem, pc, pc, resume, extra, scope);
                         }
-                        fork(pending, mem, pc, op.dest, -1, extra, scope);
+                        fork(pending, saved, mem, pc, op.dest, -1, extra, scope);
                         if taken { next = -1; break; }
                     }
                 } else if op.code == 6 {
                     for i in words[op.data] {
-                        fork(pending, mem, pc, words[op.data + 1 + i], -1, extra, scope);
+                        fork(pending, saved, mem, pc, words[op.data + 1 + i], -1, extra, scope);
                     }
                 } else if op.code == 7 || op.code == 8 {
+                    if op.code == 7 || numeric(read(mem, op.a)) { committed(mem); }
+                    let replacement = computed_fixup(mem, words, op);
+                    if replacement >= 0 {
+                        at = ins.first + replacement;
+                        continue;
+                    }
                     let effect = call(mem, sp, words, op);
                     let target = effect.inline_entry;
                     if !effect.inject_return && op.dest >= 0 { at = ins.first + op.dest; }
@@ -246,7 +301,7 @@ fn walk(words: const i32[:], code: Instruction[:], ops: Op[:], entry: i32, sp: i
                         // Inline traces share the root's slot builder and reference
                         // order, but their register and RAM writes are path-local.
                         invocation++;
-                        fork(pending, mem, pc, target, -1, -1,
+                        fork(pending, saved, mem, pc, target, -1, -1,
                             Scope { code[target].region, invocation, scope.depth + 1 });
                         // The stock continuation resumes at the callee's entry,
                         // outside the caller's restricted function body.
@@ -312,6 +367,7 @@ fn analyze(words: const i32[:], result: i32[>..]&) {
     }
     var cells = dictionary<i64, Cell> {};
     var trail: Change[>..<] = [];
+    var temporary: Change[>..<] = [];
     var callees = dictionary<u64, i64> {};
     var pages = dictionary<RamPage, i64> {};
     var addressing = dictionary<i32, RamSpace> {};
@@ -361,7 +417,7 @@ fn analyze(words: const i32[:], result: i32[>..]&) {
         r.at += killed;
     }
     if r.at != words.len { abort("bad instruction packet"); }
-    var mem = Memory { (flags & 8) != 0, 0, false, 0x30000000, cells, trail, callees, pages,
+    var mem = Memory { (flags & 8) != 0, 0, false, 0x30000000, cells, trail, temporary, callees, pages,
         page_addresses, addressing, mapped_registers, ram_initial, ram_bytes, .. };
     write(mem, sp, Value { 0, STACK });
     r.at = context_at;

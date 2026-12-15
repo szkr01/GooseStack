@@ -5,7 +5,7 @@ import values;
 struct Reader { words: const i32[:], at: i64 }
 struct Op {
     code: i32, dest: i32, a: Input, b: Input, data: i64,
-    raw_fall: i32 = -1, raw_taken: i32 = -1, guard_count: i32 = 0
+    raw_fall: i32 = -1, raw_taken: i32 = -1, guard_count: i32 = 0, dispatch: i64 = -1, commit: bool = false
 }
 struct Instruction {
     first: i64, end: i64, next: i32, flags: i32, lea: i32,
@@ -32,7 +32,7 @@ fn input(r: Reader&) -> Input {
         let record_at = r.at;
         r.at += 3;
         let killed = r.word();
-        r.at += killed;
+        r.at += killed + 2; // External function offset follows the call effect.
         return Input { id, record_at as u64 };
     }
     if id < 0 { return Input { id, r.wide() }; }
@@ -67,7 +67,7 @@ fn instructions(r: Reader&, n: i32, flags: i32, code: Instruction[>..]&, ops: Op
         for j in count {
             let tag = r.word();
             let kind = tag & 127;
-            var op = Op { code: kind, data: r.at, .. };
+            var op = Op { code: kind, data: r.at, commit: (tag & 4096) != 0, .. };
             match kind {
                 2..4 => {
                     op.data = r.word();
@@ -92,6 +92,11 @@ fn instructions(r: Reader&, n: i32, flags: i32, code: Instruction[>..]&, ops: Op
                     r.at += targets;
                 },
                 7..9 => {
+                    if (tag & 2048) != 0 {
+                        op.dispatch = r.at;
+                        let choices = r.word();
+                        r.at += choices * 4;
+                    }
                     op.dest = if (tag & 512) != 0 { r.word() } else { -1 };
                     if kind == 8 { op.a = r.input(); }
                     op.data = r.at;

@@ -77,6 +77,10 @@ final class Snapshot {
             if (f.isInline()) {
                 inlineFunctions.add(f);
             }
+            injection.registerFixup(f);
+        }
+        for (Function f : program.getFunctionManager().getExternalFunctions()) {
+            injection.registerFixup(f);
         }
         for (Register reg : program.getLanguage().getRegisters()) {
             if (reg.getAddress().isMemoryAddress() && !reg.isProcessorContext()) {
@@ -196,6 +200,7 @@ final class Snapshot {
             if (target != null && node.getSize() == program.getDefaultPointerSize()) {
                 out.put(-256 - node.getSize());
                 convention(out, target, true, false);
+                out.wide(target.getEntryPoint().getOffset());
                 return;
             }
             out.put(0);
@@ -517,6 +522,7 @@ final class Snapshot {
         FlowType flow = ins.getFlowType();
         Address fall = ins.getFallThrough();
         out.put(fall == null ? -1 : indices.getOrDefault(fall, -1));
+        int insFlags = out.size();
         out.put((flow.isTerminal() ? 1 : 0) | (flow.isCall() ? 2 : 0));
         if (hasDelay) {
             delaySlots(out, ins, indices, flow);
@@ -530,7 +536,9 @@ final class Snapshot {
         inGuardedInstruction = !expanded.guards().isEmpty();
         boolean memory = lea;
         int loadWidth = 0;
+        boolean hasConditional = false;
         for (PcodeOp op : ops) {
+            hasConditional |= op.getOpcode() == PcodeOp.CBRANCH;
             if (op.getOpcode() == PcodeOp.LOAD) {
                 loadWidth = op.getOutput().getSize();
                 memory = true;
@@ -538,6 +546,9 @@ final class Snapshot {
             if (op.getOpcode() == PcodeOp.STORE) {
                 memory = true;
             }
+        }
+        if (hasConditional) {
+            out.set(insFlags, (flow.isTerminal() ? 1 : 0) | (flow.isCall() ? 2 : 0) | 4);
         }
         // A loop can have several concrete reads on the same operand. Seed all
         // known destinations; the engine still computes the actual load address.
@@ -592,8 +603,10 @@ final class Snapshot {
             var resume = expanded.resumes().get(op);
             Integer returnEnd = expanded.returnEnds().get(op);
             var guard = expanded.guards().get(op);
+            var computed = expanded.computed().get(op);
             out.put(type | (injected ? 128 : 0) | (resume != null ? 256 : 0) |
-                (returnEnd != null ? 512 : 0) | (guard != null ? 1024 : 0));
+                (returnEnd != null ? 512 : 0) | (guard != null ? 1024 : 0) | (computed != null ? 2048 : 0) |
+                (expanded.commits().contains(op) ? 4096 : 0));
             if (guard != null) {
                 out.put(storage(op.getOutput()));
                 out.put(guard.end());
@@ -629,6 +642,15 @@ final class Snapshot {
                     out.set(at, out.size() - at - 1);
                 }
                 case PcodeOp.CALL, PcodeOp.CALLIND -> {
+                    if (computed != null) {
+                        out.put(computed.size());
+                        for (var alternative : computed) {
+                            var target = alternative.target();
+                            out.put(target.isExternalAddress() ? 1 : 0);
+                            out.wide(target.getAddressableWordOffset());
+                            out.put(alternative.start());
+                        }
+                    }
                     if (returnEnd != null) {
                         out.put(returnEnd);
                     }
@@ -717,9 +739,6 @@ final class Snapshot {
             out.put(0);
             out.put(0);
             return;
-        }
-        if (!resolvedSite && target != null && target.getCallFixup() != null) {
-            throw new Unsupported("unexpanded call fixup");
         }
         PrototypeModel model = target == null ? null : target.getCallingConvention();
         if (model == null) {

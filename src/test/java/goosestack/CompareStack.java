@@ -103,7 +103,10 @@ public final class CompareStack {
                 "4883ec200f338b4424104883c430c3",
                 // Previously declared outlying slots and stack-reference offsets.
                 "48894424e8c3",
-                "48894424e8c3"
+                "48894424e8c3",
+                // The same fixup through a computed internal and external target.
+                "4883ec28b900170000ffd1894424184883c428c3",
+                "4883ec28ff1506060000894424184883c428c3"
             });
             fixtures(ProgramBuilder._X86, "windows", workers, new String[] {
                 "5589e583ec108b45088945fc8b45fcc9c3",
@@ -389,12 +392,17 @@ public final class CompareStack {
                 </callotherfixup>
                 """, MONITOR);
             p.getFunctionManager().getFunctionAt(space.getAddress(0x1700)).setCallFixup("goose_test_branches");
+            var imported = p.getExternalManager().addExtFunction("example.dll", "sampleFixup", null,
+                SourceType.IMPORTED);
+            imported.getFunction().setCallFixup("goose_test_branches");
+            p.getReferenceManager().addExternalReference(space.getAddress(0x4010), 0, imported,
+                SourceType.IMPORTED, RefType.DATA);
         }
         finally {
             p.endTransaction(setup, true);
         }
         depths(p, workers);
-        for (long entry : List.of(0x1600L, 0x3200L, 0x3500L, 0x3600L)) {
+        for (long entry : List.of(0x1600L, 0x3200L, 0x3500L, 0x3600L, 0x3900L, 0x3a00L)) {
             var selection = new AddressSet(space.getAddress(entry));
             for (int flags = 0; flags < 4; flags++) {
                 List<String> expected = null;
@@ -409,7 +417,9 @@ public final class CompareStack {
                                 case 0x1600 -> "R 00001600 00001609 0 -16 ";
                                 case 0x3200 -> "R 00003200 00003206 1 -8 ";
                                 case 0x3500 -> "R 00003500 0000350b 1 -8 ";
-                                default -> "R 00003600 00003606 1 -16 ";
+                                case 0x3600 -> "R 00003600 00003606 1 -16 ";
+                                case 0x3900 -> "R 00003900 0000390b 0 -16 ";
+                                default -> "R 00003a00 00003a0a 0 -16 ";
                             };
                             require(actual.stream().anyMatch(s -> s.startsWith(expectedRef)),
                                 "Stock did not apply the expected compiler injection: " + expectedRef
