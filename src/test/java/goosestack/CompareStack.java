@@ -914,7 +914,7 @@ public final class CompareStack {
 
     private static void benchmark(File binary, int rounds, int workers, int flags, boolean trace,
             Set<String> inline, boolean quickImport, File symbolRanges, boolean allowEmpty) throws Exception {
-        require(binary.isFile() && rounds > 0, "Expected binary and positive trial count");
+        require(binary.isFile() && rounds >= 0, "Expected binary and non-negative trial count");
         Object consumer = new Object();
         try (var loaded = ProgramLoader.builder().source(binary).load()) {
             Program p = loaded.getPrimaryDomainObject(consumer);
@@ -1003,9 +1003,14 @@ public final class CompareStack {
                     check(initial, snapshot(p));
                 }
             }
-            double stock = median(times[0]), goose = median(times[1]);
-            System.out.printf(Locale.ROOT, "PASS median (%d pairs) stock=%.3f ms GooseStack=%.3f ms %.3fx%n",
-                rounds, stock / 1e6, goose / 1e6, stock / goose);
+            if (rounds == 0) {
+                System.out.println("PASS one same-program verification pair (no benchmark)");
+            }
+            else {
+                double stock = median(times[0]), goose = median(times[1]);
+                System.out.printf(Locale.ROOT, "PASS median (%d pairs) stock=%.3f ms GooseStack=%.3f ms %.3fx%n",
+                    rounds, stock / 1e6, goose / 1e6, stock / goose);
+            }
         }
         finally {
             p.endTransaction(tx, false);

@@ -18,6 +18,7 @@ as a native depth match.
 - For a symbolized ELF that is too large for full Auto Analyze, produce a TSV
   with `bash tools/elf-symbol-ranges.sh ELF` and pass `-PsymbolRanges=...` alongside
   `-Pbinary`. This is a symbol-guided comparison, not a full Auto Analyze run.
+  Add `-Prounds=0` for one verification pair without running a benchmark.
 
 Use `-PallowEmpty` only when the stock analyzer is expected to produce no new stack references.
 
