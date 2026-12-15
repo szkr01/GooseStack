@@ -82,14 +82,23 @@ produced zero stack references and GooseStack used no delegation.
 
 ## Compiler-library and cross-architecture regressions
 
-At `f4fe4de`, seven previously differing functions from Debian's x86-64
-`libLLVM.so.19.1` matched all 8,382 instruction depths, 2,091 stack references
-and 272 variables. The ELF SHA-256 was
+At `f4fe4de`, all 118,263 non-overlapping function ranges selected from
+Debian's x86-64 `libLLVM.so.19.1` matched across twelve memory-bounded shards.
+The Stack passes used six workers with locals enabled and parameter creation
+disabled. There were no skipped or delegated functions in these selections.
+All 12,132,581 depths, 1,924,480 references and 500,812 variables matched.
+
+The ELF SHA-256 was
 `3523f50f635d2a1ea47518a392451f2854b92823ceaf1345fb806099dd1a3b8a`.
-The disassembly was guided by separate Debian symbols with the same build ID.
-Two memory-bounded ranges from the same library also matched across 14,285
-natively analyzed functions with no delegation: 2,100,045 depths, 361,157
-references and 91,987 variables. Neither result is a whole-library comparison.
+Its [separate Debian symbols](https://debuginfod.debian.net/buildid/153555bb850d1955a88137c960da2deba32e4e92/debuginfo)
+had the same build ID. This is a symbol-guided Stack comparison, not a
+full Auto Analyze of the library.
+
+At `2461f45`, two shards containing previous regressions matched again
+across 17,990 functions, 1,959,254 depths, 315,218 references
+and 79,434 variables, also without delegation. A separate targeted
+run revisited seven functions with previous mismatches and matched all
+8,382 depths, 2,091 references and 272 variables.
 
 The same build matched Debian coreutils 9.1-1 `wc` and `sort` on AArch64,
 ARM hard-float, MIPS little-endian and PowerPC64 little-endian with quick import
