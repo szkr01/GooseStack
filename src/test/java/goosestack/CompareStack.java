@@ -147,6 +147,7 @@ public final class CompareStack {
                 "9421ffe0398014007d8903a64e800421e8410028382100204e800020",
                 "4e800020"
             });
+            overlayComparison(workers);
         }
         else {
             GhidraScriptUtil.acquireBundleHostReference();
@@ -395,6 +396,65 @@ public final class CompareStack {
         System.out.println("PASS branched call fixup and compiler userop injection");
     }
 
+    private static void overlayComparison(int workers) throws Exception {
+        var b = new ProgramBuilder("StackOverlay", ProgramBuilder._X64, "windows", null);
+        try {
+            Program p = b.getProgram();
+            var raw = p.getAddressFactory().getDefaultAddressSpace();
+            b.createMemory("base", "1000", 0x1000);
+            int tx = p.startTransaction("overlay setup");
+            Address entry;
+            try {
+                var block = p.getMemory().createInitializedBlock("shadow", raw.getAddress(0x1000),
+                    0x1000, (byte) 0, MONITOR, true);
+                block.setWrite(false);
+                entry = block.getStart();
+                p.getMemory().setBytes(raw.getAddress(0x1800), new byte[] {2, 0, 0, 0});
+                p.getMemory().getBlock(raw.getAddress(0x1800)).setWrite(false);
+                p.getMemory().setBytes(entry.add(0x800), new byte[] {1, 0, 0, 0});
+                byte[] bytes = HexFormat.of().parseHex("4883ec208b0c2500180000eb0190488d048c8950f84883c420c3");
+                p.getMemory().setBytes(entry, bytes);
+                AddressSet body = new AddressSet(entry, entry.add(bytes.length - 1));
+                var disassemble = new DisassembleCommand(body, body, true);
+                disassemble.enableCodeAnalysis(false);
+                require(disassemble.applyTo(p), "overlay disassembly failed");
+                p.getFunctionManager().createFunction("overlaySample", entry, body, SourceType.ANALYSIS);
+            }
+            finally {
+                p.endTransaction(tx, true);
+            }
+            depths(p, workers);
+            for (int flags = 0; flags < 4; flags++) {
+                List<String> expected = null;
+                for (Analyzer analyzer : List.of(new StackVariableAnalyzer(), new GooseStackAnalyzer())) {
+                    tx = p.startTransaction("overlay comparison");
+                    try {
+                        run(p, analyzer, workers, flags, new AddressSet(entry));
+                        List<String> actual = snapshot(p);
+                        if (expected == null) {
+                            expected = actual;
+                            require(actual.stream().anyMatch(s -> s.startsWith("R ") && s.contains(" -36 ")),
+                                "Stock did not read overlay memory: " + actual);
+                        }
+                        else {
+                            check(expected, actual);
+                            var stats = ((GooseStackAnalyzer) analyzer).statistics();
+                            require(stats.nativeFunctions() == 1 && stats.fallback().isEmpty(),
+                                "overlay did not run natively: " + stats);
+                        }
+                    }
+                    finally {
+                        p.endTransaction(tx, false);
+                    }
+                }
+            }
+            System.out.println("PASS overlay control flow and initial memory");
+        }
+        finally {
+            b.dispose();
+        }
+    }
+
     private static byte[] reply(int... fields) {
         var data = ByteBuffer.allocate((fields.length + 2) * 4).order(ByteOrder.LITTLE_ENDIAN);
         data.putInt(Packet.MAGIC).putInt(1);
@@ -428,8 +488,10 @@ public final class CompareStack {
                     reply(0, 0, 0, 1, 0, -8, 8, 0, 0),   // fabricated original
                     reply(0, 0, 0, 1, 0, 16, 8, 1, -1),  // disabled parameters
                     reply(0, 1, 1, 0, 0, 0, 0, -8),      // data on unsupported job
-                    reply(0, 2, 1, 0, 0, 0x6000, 0, 3),  // unsupported RAM query width
-                    reply(0, 2, 1, 0, 0, 0, 0, 1),       // invalid RAM query address
+                    reply(0, 2, 1, 0, 0, p.getAddressFactory().getDefaultAddressSpace().getSpaceID(),
+                        0x6000, 0, 3),                   // unsupported RAM query width
+                    reply(0, 2, 1, 0, 0, p.getAddressFactory().getDefaultAddressSpace().getSpaceID(),
+                        0, 0, 1),                        // invalid RAM query address
                     reply(0, 0, 0, 0, 0, 0))) {          // trailing data
                 try {
                     WriteBack.decode(data, List.of(job));

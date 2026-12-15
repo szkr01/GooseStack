@@ -65,6 +65,7 @@ fn instructions(r: Reader&, n: i32, flags: i32, code: Instruction[>..]&, ops: Op
             var op = Op { code: kind, data: r.at, .. };
             match kind {
                 2..4 => {
+                    op.data = r.word();
                     op.a = r.input();
                     op.b = r.input();
                     // Use the last memory access from the original instruction.

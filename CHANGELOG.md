@@ -30,5 +30,6 @@
 - Keep initial RAM separate from function writes, and do not treat zero bytes read from the image as constants.
 - Preserve concrete aliases across RAM pages even when the pages occur out of order in the function snapshot.
 - Fetch calculated RAM inputs on demand and retry only the affected functions before writing back.
+- Separate concrete RAM by address space, honor word-addressed memory, and resolve overlay branches and image reads.
 - Finish each function before honoring cancellation, and reject malformed native replies before write-back.
 - Keep Stack enabled when the native engine is unavailable and support Windows PowerShell 5.1 setup.

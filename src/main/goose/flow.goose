@@ -49,7 +49,7 @@ fn call(mem: Memory&, sp: i32, words: const i32[:], op: Op) -> CallResult {
     return result;
 }
 
-struct MemoryProbe { address: u64, size: i32 }
+struct MemoryProbe { address: u64, space: i32, size: i32 }
 struct WalkBudget { probes: MemoryProbe[>..]&, inline_limit: bool = false, probe_limit: bool = false }
 
 fn access(mem: Memory&, frame: Frame&, words: const i32[:], code: Instruction[:], pc: i32,
@@ -59,23 +59,27 @@ fn access(mem: Memory&, frame: Frame&, words: const i32[:], code: Instruction[:]
     if numeric(addr) {
         // Concrete RAM aliases the fixed operands in the input packet. Keep full
         // page addresses as keys, not the low 32 bits of a host pointer.
-        if addr.bits == 0 || addr.bits == 0xffffffff || addr.bits == 0xffffffffffffffff {
+        let space = op.data as i32;
+        let bounds = mem.addressing.get(space);
+        guard bounds else { abort("unknown RAM space"); }
+        let physical = (addr.bits & bounds.mask) * bounds.unit;
+        if physical == 0 || physical == 0xffffffff || physical == 0xffffffffffffffff {
             if op.code == 2 { write(mem, op.b.id, Value { .. }); }
             return;
         }
-        let offset = (addr.bits & 4095) as i64;
-        let key = addr.bits - offset as u64;
+        let offset = (physical & 4095) as i64;
+        let key = RamPage { physical - offset as u64, space };
         let page = mem.pages.get_or_insert(key, 0x800000 + mem.pages.count * 4096);
         let span = ram_span(mem, page, key, offset, size);
         if op.code == 3 {
             let v = read(mem, op.b);
             store_span(mem, span, size, 0, v);
         } else {
-            let check_missing = addr.bits >= mem.ram_min && addr.bits <= mem.ram_max;
+            let check_missing = bounds.bounded && physical >= bounds.low && physical <= bounds.high;
             let v = ram_load(mem, span, size, check_missing);
             if mem.missing_ram {
                 mem.missing_ram = false;
-                let probe = MemoryProbe { addr.bits, size };
+                let probe = MemoryProbe { physical, space, size };
                 var seen = false;
                 for prior in budget.probes {
                     if prior == probe { seen = true; break; }
@@ -284,7 +288,8 @@ fn analyze(words: const i32[:], result: i32[>..]&) {
     var cells = dictionary<i64, Cell> {};
     var trail: Change[>..<] = [];
     var callees = dictionary<u64, i64> {};
-    var pages = dictionary<u64, i64> {};
+    var pages = dictionary<RamPage, i64> {};
+    var addressing = dictionary<i32, RamSpace> {};
     var ram_initial = dictionary<i64, Value> {};
     var ram_bytes = dictionary<i64, u8> {};
     let context = r.word();
@@ -293,8 +298,7 @@ fn analyze(words: const i32[:], result: i32[>..]&) {
     var code: Instruction[>..] = [];
     var ops: Op[>..] = [];
     instructions(r, count, flags, code, ops);
-    let ram_min = r.wide();
-    let ram_max = r.wide();
+    let spaces = r.word();
     let initial = r.word();
     let initial_at = r.at;
     for i in initial {
@@ -302,13 +306,18 @@ fn analyze(words: const i32[:], result: i32[>..]&) {
         r.input();
     }
     let mapped = r.word();
-    var page_addresses: u64[>..] = [];
-    page_addresses.resize(mapped, 0);
+    var page_addresses: RamPage[>..] = [];
+    page_addresses.resize(mapped, RamPage { .. });
     for i in mapped {
-        let address = r.wide();
+        let key = RamPage { r.wide(), r.word() };
         let page = r.word();
-        page_addresses[page] = address;
-        pages.insert(address, 0x200000 + (page as i64 << 12));
+        page_addresses[page] = key;
+        pages.insert(key, 0x200000 + (page as i64 << 12));
+    }
+    for i in spaces {
+        let id = r.word();
+        let unit = r.word() as u64;
+        addressing.insert(id, RamSpace { unit, r.wide(), r.word() != 0, r.wide(), r.wide() });
     }
     let targets = r.word();
     for i in targets {
@@ -320,7 +329,7 @@ fn analyze(words: const i32[:], result: i32[>..]&) {
     }
     if r.at != words.len { abort("bad instruction packet"); }
     var mem = Memory { (flags & 8) != 0, 0, false, 0x30000000, cells, trail, callees, pages,
-        page_addresses, ram_initial, ram_bytes, false, ram_min, ram_max };
+        page_addresses, addressing, ram_initial, ram_bytes, .. };
     write(mem, sp, Value { 0, STACK });
     r.at = context_at;
     for i in context {
@@ -344,7 +353,7 @@ fn analyze(words: const i32[:], result: i32[>..]&) {
     if probes.len > 0 {
         result.append([2, probes.len as i32, 0, 0]);
         for probe in probes {
-            result.append([probe.address as! i32, (probe.address >> 32) as! i32, probe.size]);
+            result.append([probe.space, probe.address as! i32, (probe.address >> 32) as! i32, probe.size]);
         }
         return;
     }

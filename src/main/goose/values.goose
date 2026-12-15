@@ -19,13 +19,16 @@ struct Span { base: i64, split: i64 = 256, next: i64 = 0 }
 fn byte_key(span: Span, index: i64) -> i64 {
     if index < span.split { span.base + index } else { span.next + index - span.split }
 }
+struct RamPage { offset: u64 = 0, space: i32 = 0 }
+fn hash(key: RamPage) -> u64 { return hash(key.offset) ^ hash(key.space); }
+struct RamSpace { unit: u64, mask: u64, bounded: bool, low: u64, high: u64 }
 struct Memory {
     big: bool, epoch: i32, saving: bool, next_symbol: i32,
     cells: dictionary<i64, Cell>&, trail: Change[>..<]&, callees: dictionary<u64, i64>&,
-    pages: dictionary<u64, i64>&, page_addresses: const u64[:],
+    pages: dictionary<RamPage, i64>&, page_addresses: const RamPage[:],
+    addressing: dictionary<i32, RamSpace>&,
     ram_initial: dictionary<i64, Value>&, ram_bytes: dictionary<i64, u8>&,
-    missing_ram: bool = false,
-    ram_min: u64 = 0, ram_max: u64 = 0xffffffffffffffff
+    missing_ram: bool = false
 }
 
 fn number(x: u64) -> Value { Value { x, NUMBER } }
@@ -92,11 +95,17 @@ fn store(mem: Memory&, base: i64, size: i32, epoch: i32, value: Value) {
     store_span(mem, Span { base, .. }, size, epoch, value);
 }
 
-fn ram_span(mem: Memory&, page: i64, raw: u64, offset: i64, size: i32) -> Span {
+fn ram_span(mem: Memory&, page: i64, raw: RamPage, offset: i64, size: i32) -> Span {
     let base = page + offset;
     let available = 4096 - offset;
     if size <= available { return Span { base, .. }; }
-    let next = mem.pages.get_or_insert(raw + 4096, 0x800000 + mem.pages.count * 4096);
+    let bounds = mem.addressing.get(raw.space);
+    guard bounds else { abort("unknown RAM space"); }
+    let nextRaw = raw.offset + 4096;
+    let next = mem.pages.get_or_insert(RamPage {
+        if nextRaw > bounds.mask * bounds.unit + bounds.unit - 1 { 0 } else { nextRaw },
+        raw.space
+    }, 0x800000 + mem.pages.count * 4096);
     return Span { base, available, next };
 }
 

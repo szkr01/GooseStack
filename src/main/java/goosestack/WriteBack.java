@@ -20,7 +20,7 @@ import ghidra.util.task.TaskMonitor;
 final class WriteBack {
     record Ref(Instruction instruction, int operand, int offset) {}
     record Slot(int offset, DataType type, boolean parameter) {}
-    record Probe(long address, int width) {}
+    record Probe(int space, long address, int width) {}
     record Result(List<Ref> refs, List<Slot> slots, int[] depths, int status, List<Probe> probes) {
         boolean unsupported() {
             return status != 0;
@@ -50,19 +50,23 @@ final class WriteBack {
             if (id < 0 || id >= jobs.size() || decoded[id] != null ||
                 n < 0 || m < 0 || d < 0 || (status == 0 && d != ((jobs.get(id).flags() & 16) == 0
                     ? 0 : jobs.get(id).instructions().size())) ||
-                n * 12L + m * 16L + d * 4L > data.remaining() ||
+                n * (status == 2 ? 16L : 12L) + m * 16L + d * 4L > data.remaining() ||
                 (status != 0 && ((status < 1 || status > 3) || m != 0 || d != 0 ||
                     (status == 2 ? n < 1 || n > 128 : n != 0)))) {
                 throw new IOException("Invalid function result");
             }
             if (status == 2) {
                 var probes = new LinkedHashSet<Probe>();
+                var factory = jobs.get(id).function().getProgram().getAddressFactory();
                 for (int i = 0; i < n; i++) {
+                    int space = data.getInt();
+                    var requestedSpace = factory.getAddressSpace(space);
                     long address = data.getLong();
                     int width = data.getInt();
-                    if (address == 0 || address == -1L || address == 0xffffffffL ||
+                    if (requestedSpace == null || !requestedSpace.isMemorySpace() ||
+                        address == 0 || address == -1L || address == 0xffffffffL ||
                         (width != 1 && width != 2 && width != 4 && width != 8) ||
-                        !probes.add(new Probe(address, width))) {
+                        !probes.add(new Probe(space, address, width))) {
                         throw new IOException("Invalid RAM input request");
                     }
                 }

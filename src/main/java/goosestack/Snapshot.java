@@ -3,7 +3,7 @@ package goosestack;
 import java.util.*;
 
 import ghidra.app.cmd.function.CallDepthChangeInfo;
-import ghidra.program.model.address.Address;
+import ghidra.program.model.address.*;
 import ghidra.program.model.data.Undefined;
 import ghidra.program.model.lang.*;
 import ghidra.program.model.listing.*;
@@ -37,8 +37,15 @@ final class Snapshot {
     private final int flags;
     private final PrototypeModel defaultModel;
     private final Register[] context;
-    private final long minAddress;
-    private final long maxAddress;
+    private record Bounds(long low, long high) {
+        Bounds merge(Bounds other) {
+            return new Bounds(Long.compareUnsigned(low, other.low) <= 0 ? low : other.low,
+                Long.compareUnsigned(high, other.high) >= 0 ? high : other.high);
+        }
+    }
+    private final Map<AddressSpace, Bounds> memoryBounds = new HashMap<>();
+    private final Set<AddressSpace> declaredSpaces = new LinkedHashSet<>();
+    private AddressSpace initialView;
     private final Map<PrototypeModel, Varnode[]> returns = new HashMap<>();
     private final Map<Address, Integer> pages = new HashMap<>();
     private final Map<Integer, Varnode> memoryInputs = new LinkedHashMap<>();
@@ -67,11 +74,11 @@ final class Snapshot {
                 inlineFunctions.add(f);
             }
         }
-        Address low = program.getMemory().getMinAddress();
-        Address high = program.getMemory().getMaxAddress();
-        var space = program.getAddressFactory().getDefaultAddressSpace();
-        minAddress = low != null && low.getAddressSpace().equals(space) ? low.getOffset() : 0;
-        maxAddress = high != null && high.getAddressSpace().equals(space) ? high.getOffset() : -1L;
+        for (var block : program.getMemory().getBlocks()) {
+            Address low = block.getStart();
+            memoryBounds.merge(low.getAddressSpace(), new Bounds(low.getOffset(), block.getEnd().getOffset()),
+                Bounds::merge);
+        }
     }
 
     // Positive tokens pack register/unique byte offset and width. Negative tokens precede
@@ -101,9 +108,7 @@ final class Snapshot {
             return location(node.getOffset(), node.getSize(), node.isUnique());
         }
         if (node.isAddress()) {
-            if (!node.getAddress().getAddressSpace().equals(program.getAddressFactory().getDefaultAddressSpace())) {
-                throw new Unsupported("secondary memory space");
-            }
+            declaredSpaces.add(node.getAddress().getAddressSpace());
             int index = (int) node.getOffset() & 4095;
             Address page = node.getAddress().subtract(index);
             int id = pages.computeIfAbsent(page, k -> pages.size());
@@ -136,7 +141,7 @@ final class Snapshot {
     // Initial values for fixed RAM operands. Writes within the function and path
     // restoration are handled by the same byte store as registers in Goose.
     private void memoryValue(Packet out, Varnode node) {
-        Address address = node.getAddress();
+        Address address = initialView.getOverlayAddress(node.getAddress());
         if (address.getOffset() == 0 || address.getOffset() == -1L || address.getOffset() == 0xffffffffL) {
             out.put(0);
             return;
@@ -239,13 +244,15 @@ final class Snapshot {
     Job write(Packet out, Function f, Variable[] stack, TaskMonitor monitor,
             Collection<WriteBack.Probe> probes) throws CancelledException {
         pages.clear();
+        declaredSpaces.clear();
+        initialView = f.getEntryPoint().getAddressSpace();
         inlineEntries.clear();
         memoryInputs.clear();
         pointers.clear();
         loadsPointers = false;
         if (sp == null || sp.getBitLength() > 64 || defaultModel == null ||
-                !program.getLanguage().supportsPcode() || f.getEntryPoint().getAddressSpace().isOverlaySpace()) {
-            throw new Unsupported("language or overlay");
+                !program.getLanguage().supportsPcode()) {
+            throw new Unsupported("language");
         }
         List<Instruction> code = new ArrayList<>();
         Map<Address, Integer> indices = new HashMap<>();
@@ -263,6 +270,9 @@ final class Snapshot {
                 }
                 if (code.size() == MAX_INSTRUCTIONS) {
                     throw new Unsupported("instruction limit");
+                }
+                if (!ins.getAddress().getAddressSpace().equals(initialView)) {
+                    throw new Unsupported("cross-space inline trace");
                 }
                 hasDelay |= ins.getPrototype().hasDelaySlots();
                 int prototype = ins.getPrototype().hashCode();
@@ -343,8 +353,11 @@ final class Snapshot {
             }
             instruction(out, ins, indices, hasDelay);
         }
-        var space = program.getAddressFactory().getDefaultAddressSpace();
         for (var probe : probes) {
+            var space = program.getAddressFactory().getAddressSpace(probe.space());
+            if (space == null || !declaredSpaces.contains(space)) {
+                throw new Unsupported("invalid RAM space");
+            }
             Address address = space.getTruncatedAddress(probe.address(), false);
             if (address.getOffset() != probe.address()) {
                 throw new Unsupported("unrepresentable RAM input");
@@ -352,8 +365,8 @@ final class Snapshot {
             Varnode node = new Varnode(address, probe.width());
             memoryInputs.putIfAbsent(storage(node), node);
         }
-        out.wide(minAddress);
-        out.wide(maxAddress);
+        int spaces = out.size();
+        out.put(0);
         int inputs = out.size();
         out.put(0);
         for (var entryValue : memoryInputs.entrySet()) {
@@ -379,10 +392,29 @@ final class Snapshot {
             }
         }
         out.set(inputs, memoryInputs.size());
+        // Output pages before their associated addressing metadata; the engine
+        // needs complete raw keys before looking up a split input.
         out.put(pages.size());
         for (var page : pages.entrySet()) {
             out.wide(page.getKey().getOffset());
+            out.put(page.getKey().getAddressSpace().getSpaceID());
             out.put(page.getValue());
+        }
+        out.set(spaces, declaredSpaces.size());
+        for (AddressSpace space : declaredSpaces) {
+            out.put(space.getSpaceID());
+            out.put(space.getAddressableUnitSize());
+            out.wide(space.getSize() == 64 ? -1L : (1L << space.getSize()) - 1);
+            Bounds limit = memoryBounds.get(space);
+            if (initialView instanceof OverlayAddressSpace overlay && overlay.getOverlayedSpace().equals(space)) {
+                Bounds view = memoryBounds.get(initialView);
+                if (view != null) {
+                    limit = limit == null ? view : limit.merge(view);
+                }
+            }
+            out.put(limit == null ? 0 : 1);
+            out.wide(limit == null ? 0 : limit.low());
+            out.wide(limit == null ? 0 : limit.high());
         }
         // Keep numerically known function pointers usable in comparisons as well
         // as through register and memory copies leading to an indirect call.
@@ -502,7 +534,7 @@ final class Snapshot {
                     Varnode dest = op.getInput(0);
                     out.put(dest.isConstant() ? 1 : 0);
                     out.put(dest.isConstant() ? (int) dest.getOffset() :
-                        indices.getOrDefault(dest.getAddress(), -1));
+                        indices.getOrDefault(initialView.getOverlayAddress(dest.getAddress()), -1));
                     if (type == PcodeOp.CBRANCH) {
                         input(out, op.getInput(1));
                         if (resume != null) {
@@ -529,10 +561,13 @@ final class Snapshot {
                     call(out, op, ins, fall);
                 }
                 case PcodeOp.LOAD, PcodeOp.STORE -> {
-                    if ((int) op.getInput(0).getOffset() !=
-                            program.getAddressFactory().getDefaultAddressSpace().getSpaceID()) {
-                        throw new Unsupported("secondary memory space");
+                    int spaceId = (int) op.getInput(0).getOffset();
+                    var space = program.getAddressFactory().getAddressSpace(spaceId);
+                    if (space == null || !space.isMemorySpace()) {
+                        throw new Unsupported("non-RAM load/store");
                     }
+                    declaredSpaces.add(space);
+                    out.put(spaceId);
                     loadsPointers |= type == PcodeOp.LOAD &&
                         op.getOutput().getSize() == program.getDefaultPointerSize();
                     input(out, op.getInput(1));
