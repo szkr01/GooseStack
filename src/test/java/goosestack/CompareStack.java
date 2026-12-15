@@ -95,7 +95,9 @@ public final class CompareStack {
                 // Fixed compiler userop injections may change the caller's stack.
                 "4883ec200f318b4424104883c430c3",
                 // Allocate pages in 0x4000, 0x6000, 0x5000 order, then cross the gap.
-                "8b0c25004000008b0c250060000048c7c1fc4f000048892425fc4f0000488b018950f8c3"
+                "8b0c25004000008b0c250060000048c7c1fc4f000048892425fc4f0000488b018950f8c3",
+                // A byte from a calculated read-only address changes a stack reference.
+                "b9f05f00004883c1100fb611488d04948948f8c3"
             });
             fixtures(ProgramBuilder._X86, "windows", workers, new String[] {
                 "5589e583ec108b45088945fc8b45fcc9c3",
@@ -145,7 +147,8 @@ public final class CompareStack {
             try {
                 benchmark(new File(args[1]), Integer.parseInt(args[2]), workers,
                     Integer.parseInt(args[4]), Boolean.parseBoolean(args[5]),
-                    args.length > 6 && !args[6].isBlank() ? Set.of(args[6].split(",")) : Set.of());
+                    args.length > 6 && !args[6].isBlank() ? Set.of(args[6].split(",")) : Set.of(),
+                    args.length > 7 && Boolean.parseBoolean(args[7]));
             }
             finally {
                 GhidraScriptUtil.releaseBundleHostReference();
@@ -416,6 +419,8 @@ public final class CompareStack {
                     reply(0, 0, 0, 1, 0, -8, 8, 0, 0),   // fabricated original
                     reply(0, 0, 0, 1, 0, 16, 8, 1, -1),  // disabled parameters
                     reply(0, 1, 1, 0, 0, 0, 0, -8),      // data on unsupported job
+                    reply(0, 2, 1, 0, 0, 0x6000, 0, 3),  // unsupported RAM query width
+                    reply(0, 2, 1, 0, 0, 0, 0, 1),       // invalid RAM query address
                     reply(0, 0, 0, 0, 0, 0))) {          // trailing data
                 try {
                     WriteBack.decode(data, List.of(job));
@@ -561,7 +566,10 @@ public final class CompareStack {
                 continue;
             }
             input.set(2, jobs.size());
-            var reply = WriteBack.decode(NativeBatch.run(input, MONITOR), jobs);
+            WriteBack.Result[] reply;
+            try (var session = new NativeBatch.Session()) {
+                reply = ResolveMemory.run(session, snapshot, input, jobs, workers, MONITOR);
+            }
             for (int i = 0; i < jobs.size(); i++) {
                 if (reply[i].unsupported()) {
                     skipped.merge(reply[i].reason(), 1, Integer::sum);
@@ -594,14 +602,13 @@ public final class CompareStack {
     }
 
     private static void benchmark(File binary, int rounds, int workers, int flags, boolean trace,
-            Set<String> inline)
-            throws Exception {
+            Set<String> inline, boolean quickImport) throws Exception {
         require(binary.isFile() && rounds > 0, "Expected binary and positive trial count");
         Object consumer = new Object();
         try (var loaded = ProgramLoader.builder().source(binary).load()) {
             Program p = loaded.getPrimaryDomainObject(consumer);
             try {
-                benchmark(p, rounds, workers, flags, trace, inline);
+                benchmark(p, rounds, workers, flags, trace, inline, quickImport);
             }
             finally {
                 p.release(consumer);
@@ -610,8 +617,7 @@ public final class CompareStack {
     }
 
     private static void benchmark(Program p, int rounds, int workers, int flags, boolean trace,
-            Set<String> inline)
-            throws Exception {
+            Set<String> inline, boolean quickImport) throws Exception {
         int setup = p.startTransaction("prepare");
         try {
             var manager = AutoAnalysisManager.getAnalysisManager(p);
@@ -619,6 +625,16 @@ public final class CompareStack {
             Options options = p.getOptions(Program.ANALYSIS_PROPERTIES);
             options.setBoolean("Stack", false);
             options.setBoolean("GooseStack", false);
+            if (quickImport) {
+                for (String name : options.getOptionNames()) {
+                    if (name.indexOf('.') < 0 &&
+                        (name.startsWith("Decompiler") || name.startsWith("DWARF") ||
+                            List.of("Function ID", "Apply Data Archives", "Embedded Media").contains(name))) {
+                        options.setBoolean(name, false);
+                    }
+                }
+                System.out.println("Quick import: omitted decompiler, DWARF, signature and media analyzers");
+            }
             GhidraProject.analyze(p);
             Set<String> found = new HashSet<>();
             if (!inline.isEmpty()) {

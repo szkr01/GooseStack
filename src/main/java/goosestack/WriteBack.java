@@ -20,7 +20,8 @@ import ghidra.util.task.TaskMonitor;
 final class WriteBack {
     record Ref(Instruction instruction, int operand, int offset) {}
     record Slot(int offset, DataType type, boolean parameter) {}
-    record Result(List<Ref> refs, List<Slot> slots, int[] depths, int status) {
+    record Probe(long address, int width) {}
+    record Result(List<Ref> refs, List<Slot> slots, int[] depths, int status, List<Probe> probes) {
         boolean unsupported() {
             return status != 0;
         }
@@ -47,11 +48,26 @@ final class WriteBack {
             int id = data.getInt(), status = data.getInt();
             int n = data.getInt(), m = data.getInt(), d = data.getInt();
             if (id < 0 || id >= jobs.size() || decoded[id] != null ||
-                n < 0 || m < 0 || (status == 0 && d != ((jobs.get(id).flags() & 16) == 0
+                n < 0 || m < 0 || d < 0 || (status == 0 && d != ((jobs.get(id).flags() & 16) == 0
                     ? 0 : jobs.get(id).instructions().size())) ||
                 n * 12L + m * 16L + d * 4L > data.remaining() ||
-                (status != 0 && ((status < 1 || status > 3) || n != 0 || m != 0 || d != 0))) {
+                (status != 0 && ((status < 1 || status > 3) || m != 0 || d != 0 ||
+                    (status == 2 ? n < 1 || n > 128 : n != 0)))) {
                 throw new IOException("Invalid function result");
+            }
+            if (status == 2) {
+                var probes = new LinkedHashSet<Probe>();
+                for (int i = 0; i < n; i++) {
+                    long address = data.getLong();
+                    int width = data.getInt();
+                    if (address == 0 || address == -1L || address == 0xffffffffL ||
+                        (width != 1 && width != 2 && width != 4 && width != 8) ||
+                        !probes.add(new Probe(address, width))) {
+                        throw new IOException("Invalid RAM input request");
+                    }
+                }
+                decoded[id] = new Result(List.of(), List.of(), new int[0], status, List.copyOf(probes));
+                continue;
             }
             Snapshot.Job job = jobs.get(id);
             List<Instruction> code = job.instructions();
@@ -97,7 +113,7 @@ final class WriteBack {
             for (int i = 0; i < d; i++) {
                 depths[i] = data.getInt();
             }
-            decoded[id] = new Result(refs, slots, depths, status);
+            decoded[id] = new Result(refs, slots, depths, status, List.of());
         }
         if (data.hasRemaining()) {
             throw new IOException("Trailing GooseStack data");

@@ -46,7 +46,11 @@ fn call(mem: Memory&, sp: i32, words: const i32[:], op: Op) -> i32 {
     return -1;
 }
 
-fn access(mem: Memory&, frame: Frame&, words: const i32[:], code: Instruction[:], pc: i32, op: Op) {
+struct MemoryProbe { address: u64, size: i32 }
+struct WalkBudget { probes: MemoryProbe[>..]&, inline_limit: bool = false, probe_limit: bool = false }
+
+fn access(mem: Memory&, frame: Frame&, words: const i32[:], code: Instruction[:], pc: i32,
+        op: Op, budget: WalkBudget&) {
     let addr = read(mem, op.a);
     let size = width(op.b.id);
     if numeric(addr) {
@@ -65,7 +69,20 @@ fn access(mem: Memory&, frame: Frame&, words: const i32[:], code: Instruction[:]
             store_span(mem, span, size, 0, v);
         } else {
             let check_missing = addr.bits >= mem.ram_min && addr.bits <= mem.ram_max;
-            write(mem, op.b.id, ram_load(mem, span, size, check_missing));
+            let v = ram_load(mem, span, size, check_missing);
+            if mem.missing_ram {
+                mem.missing_ram = false;
+                let probe = MemoryProbe { addr.bits, size };
+                var seen = false;
+                for prior in budget.probes {
+                    if prior == probe { seen = true; break; }
+                }
+                if !seen {
+                    if budget.probes.len == 128 { budget.probe_limit = true; }
+                    else { budget.probes.push(probe); }
+                }
+            }
+            write(mem, op.b.id, v);
         }
         return;
     }
@@ -106,8 +123,6 @@ fn excessive(run: Run&, ins: Instruction) -> bool {
     }
     return run.count > 100;
 }
-
-struct WalkBudget { inline_limit: bool = false }
 
 fn walk(words: const i32[:], code: Instruction[:], ops: Op[:], entry: i32, sp: i32,
         mem: Memory&, frame: Frame&, depths: i32[:], budget: WalkBudget&) -> bool {
@@ -164,8 +179,8 @@ fn walk(words: const i32[:], code: Instruction[:], ops: Op[:], entry: i32, sp: i
                 let op = ops[at];
                 at++;
                 if op.code == 2 || op.code == 3 {
-                    access(mem, frame, words, code, pc, op);
-                    if mem.missing_ram { return false; }
+                    access(mem, frame, words, code, pc, op, budget);
+                    if budget.probe_limit { return false; }
                 } else if op.code == 4 || op.code == 5 {
                     let cond = read(mem, op.a);
                     let taken = op.code == 4 || (numeric(cond) && cond.bits != 0);
@@ -318,9 +333,18 @@ fn analyze(words: const i32[:], result: i32[>..]&) {
     // Isolate the reader's borrowed slice from the mutable state passed to walk.
     var payload: i32[>..] = [];
     payload.append(words);
-    var budget = WalkBudget {};
-    if !walk(payload, code, ops, entry, sp, mem, frame, depths, budget) {
-        result.append([if budget.inline_limit { 3 } else if mem.missing_ram { 2 } else { 1 }, 0, 0, 0]);
+    var probes: MemoryProbe[>..] = [];
+    var budget = WalkBudget { probes, .. };
+    let complete = walk(payload, code, ops, entry, sp, mem, frame, depths, budget);
+    if probes.len > 0 {
+        result.append([2, probes.len as i32, 0, 0]);
+        for probe in probes {
+            result.append([probe.address as! i32, (probe.address >> 32) as! i32, probe.size]);
+        }
+        return;
+    }
+    if !complete {
+        result.append([if budget.inline_limit { 3 } else { 1 }, 0, 0, 0]);
         return;
     }
     result.append([0, refs.len as i32, slots.len as i32, depths.len as i32]);

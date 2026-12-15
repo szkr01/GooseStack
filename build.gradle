@@ -67,7 +67,7 @@ tasks.register('compareStack', JavaExec) {
     classpath = files(sourceSets.test.output, new File(module, 'lib/GooseStack.jar'),
         configurations.testRuntimeClasspath)
     mainClass = 'goosestack.CompareStack'
-    maxHeapSize = '4g'
+    maxHeapSize = project.findProperty('heap') ?: '4g'
     systemProperty 'java.awt.headless', 'true'
     systemProperty 'ghidra.external.modules', module
     systemProperty 'application.settingsdir', layout.buildDirectory.dir('test-settings').get().asFile
@@ -81,7 +81,7 @@ tasks.register('compareStack', JavaExec) {
     }
     args ghidraInstallDir, binary, project.findProperty('rounds') ?: 1,
         project.findProperty('workers') ?: 2, project.findProperty('flags') ?: 1,
-        project.hasProperty('depths'), project.findProperty('inline') ?: ''
+        project.hasProperty('depths'), project.findProperty('inline') ?: '', project.hasProperty('quickImport')
 }
 
 check {

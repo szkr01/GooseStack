@@ -135,7 +135,7 @@ public final class GooseStackAnalyzer extends AbstractAnalyzer {
                 monitor.setMessage("GooseStack: analyzing " + jobs.size() + " functions");
                 WriteBack.Result[] results;
                 try {
-                    results = WriteBack.decode(session.run(packet, monitor), jobs);
+                    results = ResolveMemory.run(session, snapshot, packet, jobs, workers, monitor);
                 }
                 catch (IOException e) {
                     log.appendMsg(getName(), e.toString());

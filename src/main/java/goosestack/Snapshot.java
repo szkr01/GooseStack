@@ -233,6 +233,11 @@ final class Snapshot {
 
     Job write(Packet out, Function f, Variable[] stack, TaskMonitor monitor)
             throws CancelledException {
+        return write(out, f, stack, monitor, List.of());
+    }
+
+    Job write(Packet out, Function f, Variable[] stack, TaskMonitor monitor,
+            Collection<WriteBack.Probe> probes) throws CancelledException {
         pages.clear();
         inlineEntries.clear();
         memoryInputs.clear();
@@ -337,6 +342,15 @@ final class Snapshot {
                 }
             }
             instruction(out, ins, indices, hasDelay);
+        }
+        var space = program.getAddressFactory().getDefaultAddressSpace();
+        for (var probe : probes) {
+            Address address = space.getTruncatedAddress(probe.address(), false);
+            if (address.getOffset() != probe.address()) {
+                throw new Unsupported("unrepresentable RAM input");
+            }
+            Varnode node = new Varnode(address, probe.width());
+            memoryInputs.putIfAbsent(storage(node), node);
         }
         out.wide(minAddress);
         out.wide(maxAddress);
