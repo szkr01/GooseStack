@@ -72,7 +72,7 @@ fn instructions(r: Reader&, n: i32, flags: i32, code: Instruction[>..]&, ops: Op
             var op = Op { code: kind, commit: (tag & 4096) != 0, .. };
             if (tag & 16384) != 0 {
                 op.dynamic = r.at;
-                r.word(); // Original P-code index, invariant across retries.
+                r.wide(); // Stable path through the instruction and its compiler snippets.
                 let models = r.word();
                 r.at += models;
                 let args = r.word();

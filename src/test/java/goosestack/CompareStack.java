@@ -395,6 +395,16 @@ public final class CompareStack {
                 </callfixup>
                 """, MONITOR);
             extension.addReplaceCompilerSpecExtension("""
+                <callfixup name="goose_test_nested_userops">
+                  <pcode><body><![CDATA[
+                    ECX = 8;
+                    RAX = rdpmc(ECX);
+                    ECX = 4;
+                    RAX = rdpmc(ECX);
+                  ]]></body></pcode>
+                </callfixup>
+                """, MONITOR);
+            extension.addReplaceCompilerSpecExtension("""
                 <callotherfixup targetop="rdtsc">
                   <pcode><output name="stamp"/>
                     <body><![CDATA[
@@ -500,11 +510,21 @@ public final class CompareStack {
             depths(p, workers);
             injectedReference(p, workers, code.getAddress(0x3500), "R 00003500 00003513 1 -4 ");
             injectedReference(p, workers, code.getAddress(0x3600), "R 00003600 00003606 1 -16 ");
+            int nested = p.startTransaction("two dynamic sites in a call fixup");
+            try {
+                p.getFunctionManager().getFunctionAt(code.getAddress(0x1700))
+                    .setCallFixup("goose_test_nested_userops");
+            }
+            finally {
+                p.endTransaction(nested, true);
+            }
+            depths(p, workers);
+            injectedReference(p, workers, code.getAddress(0x1600), "R 00001600 00001609 0 -4 ");
         }
         finally {
             registration.invoke(library, originals);
         }
-        System.out.println("PASS generated userop with known and unknown runtime arguments");
+        System.out.println("PASS generated userop with known, unknown and nested runtime arguments");
     }
 
     private static WriteBack.Result runtimeInputs(Snapshot snapshot, Function function,
@@ -841,8 +861,8 @@ public final class CompareStack {
                         0x6000, 0, 3),                   // unsupported RAM query width
                     reply(0, 2, 1, 0, 0, p.getAddressFactory().getDefaultAddressSpace().getSpaceID(),
                         0, 0, 1),                        // invalid RAM query address
-                    reply(0, 4, 1, 0, 0, 0, 999999, 0, 1, 1, 0x1100, 0), // invalid P-code index
-                    reply(0, 4, 1, 0, 0, 0, 0, 0, 1, 1, 0x1100, 0),      // not an indirect call
+                    reply(0, 4, 1, 0, 0, 999999, 0, 1, 0, 1, 1, 0x1100, 0), // invalid instruction
+                    reply(0, 4, 1, 0, 0, 0, 0, 1, 0, 1, 1, 0x1100, 0),      // unknown runtime site
                     reply(0, 0, 0, 0, 0, 0))) {          // trailing data
                 try {
                     WriteBack.decode(data, List.of(job));

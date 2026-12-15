@@ -5,7 +5,7 @@
 ### Added
 
 - Resolve target-address-dependent return injections using the indirect destinations reached by the native trace.
-- Materialize processor-generated userops when their register or memory inputs become concrete during analysis.
+- Materialize processor-generated userops when their register or memory inputs become concrete, including inside another injected snippet.
 - Match delayed stack operands whose instruction belongs to a different function without tracing that instruction separately.
 - Trace inline calls across address spaces using the caller's and callee's original memory views.
 

@@ -11,7 +11,6 @@ import ghidra.program.model.data.Undefined;
 import ghidra.program.model.lang.PrototypeModel;
 import ghidra.program.model.listing.*;
 import ghidra.program.model.listing.Function.FunctionUpdateType;
-import ghidra.program.model.pcode.PcodeOp;
 import ghidra.program.model.symbol.*;
 import ghidra.program.util.VariableStorageConflicts;
 import ghidra.util.Msg;
@@ -21,10 +20,11 @@ import ghidra.util.task.TaskMonitor;
 /** Validate a complete reply before allowing the first edit. Ghidra owns types and storage. */
 final class WriteBack {
     private static final int MAX_PROBES_PER_REPLY = 512;
+    static final int MAX_RUNTIME_ARGUMENTS = 64;
     record Ref(Instruction instruction, int operand, int offset) {}
     record Slot(int offset, DataType type, boolean parameter) {}
     record Probe(int space, long address, int width) {}
-    record DynamicProbe(Address address, int ordinal, int kind, int model, List<Long> values) {}
+    record DynamicProbe(Address address, long key, int kind, int model, List<Long> values) {}
     record Result(List<Ref> refs, List<Slot> slots, int[] depths, int status,
             List<Probe> probes, List<DynamicProbe> dynamic) {
         boolean unsupported() {
@@ -56,7 +56,7 @@ final class WriteBack {
             if (id < 0 || id >= jobs.size() || decoded[id] != null ||
                 n < 0 || m < 0 || d < 0 || (status == 0 && d != ((jobs.get(id).flags() & 16) == 0
                     ? 0 : jobs.get(id).instructions().size())) ||
-                n * (status == 2 ? 16L : status == 4 ? 28L : 12L) + m * 16L + d * 4L > data.remaining() ||
+                n * (status == 2 ? 16L : status == 4 ? 32L : 12L) + m * 16L + d * 4L > data.remaining() ||
                 (status != 0 && ((status < 1 || status > 4) || m != 0 || d != 0 ||
                     (status == 2 || status == 4 ? n < 1 || n > MAX_PROBES_PER_REPLY : n != 0)))) {
                 throw new IOException("Invalid function result");
@@ -80,32 +80,32 @@ final class WriteBack {
                 continue;
             }
             if (status == 4) {
-                var code = jobs.get(id).instructions();
+                var job = jobs.get(id);
+                var code = job.instructions();
                 var probes = new LinkedHashSet<DynamicProbe>();
                 for (int i = 0; i < n; i++) {
-                    if (data.remaining() < 20) {
+                    if (data.remaining() < 24) {
                         throw new IOException("Truncated runtime injection request");
                     }
-                    int pc = data.getInt(), ordinal = data.getInt(), kind = data.getInt();
-                    int model = data.getInt(), countValues = data.getInt();
-                    if (pc < 0 || pc >= code.size() || ordinal < 0 || kind < 0 || kind > 2 ||
-                        (kind == 2 ? model != 0 : model < 1 || model > 4096 || countValues != 1) ||
-                        countValues < 1 || countValues > 8 || data.remaining() < countValues * 8) {
+                    int pc = data.getInt();
+                    long key = data.getLong();
+                    int kind = data.getInt(), model = data.getInt(), countValues = data.getInt();
+                    if (pc < 0 || pc >= code.size() || kind < 0 || kind > 2 ||
+                        countValues < 1 || countValues > MAX_RUNTIME_ARGUMENTS || data.remaining() < countValues * 8) {
                         throw new IOException("Invalid runtime injection request");
                     }
-                    Instruction instruction = code.get(pc);
-                    PcodeOp[] pcode = instruction.getPcode(true);
-                    if (ordinal >= pcode.length || pcode[ordinal].getOpcode() !=
-                            (kind == 2 ? PcodeOp.CALLOTHER : PcodeOp.CALLIND) ||
-                        (kind == 2 && countValues != pcode[ordinal].getNumInputs() - 1)) {
+                    var site = job.runtimeSites().get(new Snapshot.RuntimeLocation(pc, key));
+                    if (site == null || (kind == 2 ? model != 0 || site.arguments().size() != countValues
+                            : countValues != 1 || !site.models().contains(model))) {
                         throw new IOException("Invalid runtime injection site");
                     }
+                    Instruction instruction = code.get(pc);
                     var values = new ArrayList<Long>(countValues);
                     boolean changed = false;
                     for (int arg = 0; arg < countValues; arg++) {
                         long value = data.getLong();
                         if (kind == 2) {
-                            var node = pcode[ordinal].getInput(arg + 1);
+                            var node = site.arguments().get(arg);
                             changed |= !node.isConstant();
                             if (node.isConstant() && node.getOffset() != value) {
                                 throw new IOException("Changed literal compiler input");
@@ -114,7 +114,7 @@ final class WriteBack {
                         values.add(value);
                     }
                     if ((kind == 2 && !changed) ||
-                        !probes.add(new DynamicProbe(instruction.getMinAddress(), ordinal, kind, model,
+                        !probes.add(new DynamicProbe(instruction.getMinAddress(), key, kind, model,
                             List.copyOf(values)))) {
                         throw new IOException("Unexpected runtime injection request");
                     }

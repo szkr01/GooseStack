@@ -99,7 +99,7 @@ fn call(mem: Memory&, sp: i32, words: const i32[:], op: Op) -> CallResult {
 }
 
 struct MemoryProbe { address: u64, space: i32, size: i32 }
-struct DynamicRequest { pc: i32, ordinal: i32, kind: i32, model: i32, values: u64[] }
+struct DynamicRequest { pc: i32, key: u64, kind: i32, model: i32, values: u64[] }
 struct WalkBudget {
     probes: MemoryProbe[>..]&, requests: DynamicRequest[>..]&,
     inline_limit: bool = false, probe_limit: bool = false
@@ -118,7 +118,7 @@ fn dynamic_body(mem: Memory&, words: const i32[:], op: Op, pc: i32,
         callee: CallTarget, model: i32, budget: WalkBudget&) -> i32 {
     if op.dynamic < 0 { return -2; }
     var data = Reader { words, op.dynamic };
-    let ordinal = data.word();
+    let key = data.wide();
     let models = data.word();
     var needs_target = false;
     for i in models {
@@ -153,11 +153,11 @@ fn dynamic_body(mem: Memory&, words: const i32[:], op: Op, pc: i32,
         if same { return start; }
     }
     for prior in budget.requests {
-        if prior.pc == pc && prior.ordinal == ordinal && prior.kind == kind && prior.model == model &&
+        if prior.pc == pc && prior.key == key && prior.kind == kind && prior.model == model &&
             matching_values(prior.values, values) { return -1; }
     }
     if budget.requests.len < 512 {
-        budget.requests.push(DynamicRequest { pc, ordinal, kind, model, copy(values) });
+        budget.requests.push(DynamicRequest { pc, key, kind, model, copy(values) });
     }
     return -1;
 }
@@ -545,7 +545,8 @@ fn analyze(words: const i32[:], result: i32[>..]&) {
     if requests.len > 0 {
         result.append([4, requests.len as i32, 0, 0]);
         for request in requests {
-            result.append([request.pc, request.ordinal, request.kind, request.model, request.values.len as i32]);
+            result.append([request.pc, request.key as! i32, (request.key >> 32) as! i32,
+                request.kind, request.model, request.values.len as i32]);
             for value in request.values {
                 result.append([value as! i32, (value >> 32) as! i32]);
             }

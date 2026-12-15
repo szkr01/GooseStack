@@ -29,8 +29,11 @@ final class Snapshot {
         }
     }
 
+    record RuntimeLocation(int instruction, long key) {}
+
     record Job(Function function, List<Instruction> instructions, List<Variable> existing, int flags,
-            boolean inlineScope, boolean detachedOperands, int tracedInstructions, Set<Integer> inheritedOffsets) {
+            boolean inlineScope, boolean detachedOperands, int tracedInstructions, Set<Integer> inheritedOffsets,
+            Map<RuntimeLocation, Injection.DynamicSite> runtimeSites) {
         boolean sharedWrites() {
             return inlineScope || detachedOperands;
         }
@@ -436,6 +439,7 @@ final class Snapshot {
         }
         out.set(count, (out.size() - count - 1) / 3);
         int region = 0;
+        Map<RuntimeLocation, Injection.DynamicSite> runtimeSites = new HashMap<>();
         for (int i = 0; i < code.size(); i++) {
             while (region + 1 < starts.size() && starts.get(region + 1) == i) {
                 region++;
@@ -464,7 +468,7 @@ final class Snapshot {
             }
             else {
                 instruction(out, ins, indices, detached, hasDelay,
-                    payloadInputs.getOrDefault(ins.getMinAddress(), List.of()));
+                    payloadInputs.getOrDefault(ins.getMinAddress(), List.of()), i, runtimeSites);
             }
         }
         for (var probe : probes) {
@@ -586,7 +590,7 @@ final class Snapshot {
         }
         out.set(table, targets);
         return new Job(f, code, existing, jobFlags, inlineScope, detachedOperands, traced,
-            inheritedOffsets == null ? Set.of() : Set.copyOf(inheritedOffsets));
+            inheritedOffsets == null ? Set.of() : Set.copyOf(inheritedOffsets), Map.copyOf(runtimeSites));
     }
 
     private void memoryValues(Packet out, int token, Varnode node, Map<AddressSpace, Integer> views,
@@ -614,7 +618,8 @@ final class Snapshot {
     }
 
     private void instruction(Packet out, Instruction ins, Map<Address, Integer> indices,
-            Map<Address, Integer> detached, boolean hasDelay, List<WriteBack.DynamicProbe> payloadInputs) {
+            Map<Address, Integer> detached, boolean hasDelay, List<WriteBack.DynamicProbe> payloadInputs,
+            int pc, Map<RuntimeLocation, Injection.DynamicSite> runtimeSites) {
         FlowType flow = ins.getFlowType();
         Address fall = ins.getFallThrough();
         out.put(fall == null ? -1 : indices.getOrDefault(fall, -1));
@@ -676,7 +681,8 @@ final class Snapshot {
                 (expanded.commits().contains(op) ? 4096 : 0) | (returnSites != null ? 8192 : 0) |
                 (dynamic != null ? 16384 : 0));
             if (dynamic != null) {
-                out.put(dynamic.ordinal());
+                runtimeSites.put(new RuntimeLocation(pc, dynamic.key()), dynamic);
+                out.wide(dynamic.key());
                 out.put(dynamic.models().size());
                 for (int model : dynamic.models()) {
                     out.put(model);
