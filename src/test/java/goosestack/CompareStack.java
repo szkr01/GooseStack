@@ -650,12 +650,14 @@ public final class CompareStack {
         try {
             Program p = builder.getProgram();
             var space = p.getAddressFactory().getDefaultAddressSpace();
-            builder.createMemory("text", "1000", 0x200);
+            builder.createMemory("text", "1000", 0x300);
             String[] bytes = {
                 // An 8 GiB displacement has the same low 32 bits as a saved stack pointer.
                 "4883ec40488d4424104889442408b9ffffffff488b54cc108b42fc4883c440c3",
                 // A suspect zero is not the base of AND with a normal register constant.
-                "b801000000488d40ff48baffffffffffffff1f4821c248ffc24883e2fc8974d4c0894424f8c3"
+                "b801000000488d40ff48baffffffffffffff1f4821c248ffc24883e2fc8974d4c0894424f8c3",
+                // An unknown 32-bit load must not compare equal to the previously copied register.
+                "4189f58b374429ee8944b4a0894424f8c3"
             };
             int setup = p.startTransaction("symbolic address setup");
             try {
@@ -676,7 +678,8 @@ public final class CompareStack {
             depths(p, workers);
             injectedReference(p, workers, space.getAddress(0x1000), "R 00001000 00001009 0 -56 ");
             injectedReference(p, workers, space.getAddress(0x1100), "R 00001100 00001121 0 -8 ");
-            System.out.println("PASS full-width symbolic memory and suspect-mask arithmetic");
+            injectedReference(p, workers, space.getAddress(0x1200), "R 00001200 0000120c 0 -8 ");
+            System.out.println("PASS full-width symbolic memory, suspect masks and subregister identity");
         }
         finally {
             builder.dispose();

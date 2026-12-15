@@ -407,7 +407,10 @@ fn walk(words: const i32[:], code: Instruction[:], ops: Op[:], entry: i32, sp: i
                     }
                     if !ready {
                         let segment = read(mem, op.a);
-                        write(mem, op.dest, if symbolic(segment) { segment } else { Value { .. } });
+                        // The segment translation widens the offset to the linear address size.
+                        write(mem, op.dest, if symbolic(segment) {
+                            Value { segment.bits, segment.kind, width(op.dest) }
+                        } else { Value { .. } });
                         at = ins.first + op.raw_fall;
                     }
                 } else if op.dest != 0 {

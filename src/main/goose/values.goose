@@ -10,7 +10,9 @@ let CALLEE = 3;
 let SUSPECT = 4;
 let SYMBOL = 5;
 
-struct Value { bits: u64, kind: i32 }
+// Positive width belongs to a symbolic Varnode, not its destination.
+// A negative width distinguishes an unbound hardware-register Varnode.
+struct Value { bits: u64, kind: i32, size: i32 = 0 }
 struct Input { id: i32, immediate: u64 = 0 }
 struct Cell { value: Value, base: i64, size: i32, epoch: i32, written: i32 }
 struct Change { key: i64, old: Cell }
@@ -58,15 +60,21 @@ fn load_span(mem: Memory&, span: Span, size: i32, epoch: i32) -> Value {
     let base = span.base;
     if size <= 0 { return Value { .. }; }
     var result = Value { .. };
+    var origin = base;
+    var version = 0;
     for i in size {
         let cell = mem.cells.get(byte_key(span, i));
         guard cell else { return Value { .. }; }
         if cell.epoch != epoch || cell.value.kind == UNKNOWN { return Value { .. }; }
         if cell.value.kind != NUMBER {
-            if cell.base != base || cell.size != size || (i != 0 && result != cell.value) {
+            let stored_size = if cell.value.size < 0 { -cell.value.size } else { cell.value.size };
+            let fits = if stored_size == 0 { cell.base == base && cell.size == size } else { stored_size == size };
+            if !fits || (i != 0 && (result != cell.value || origin != cell.base || version != cell.written)) {
                 return Value { .. };
             }
             result = cell.value;
+            origin = cell.base;
+            version = cell.written;
         } else {
             if result.kind != UNKNOWN && result.kind != NUMBER { return Value { .. }; }
             let pos = if mem.big { size - i - 1 } else { i };
@@ -85,6 +93,7 @@ fn load(mem: Memory&, base: i64, size: i32, epoch: i32) -> Value {
 
 fn store_span(mem: Memory&, span: Span, size: i32, epoch: i32, value: Value) {
     let base = span.base;
+    let stored = if symbolic(value) && value.size == 0 { Value { value.bits, value.kind, size } } else { value };
     for i in size {
         let key = byte_key(span, i);
         var cell .= mem.cells.get_or_insert(key, Cell { .. });
@@ -92,7 +101,7 @@ fn store_span(mem: Memory&, span: Span, size: i32, epoch: i32, value: Value) {
         if mem.track_temporary && (key >= 0 && key < 0x200000) {
             mem.temporary.push(Change { key, cell });
         }
-        var v = value;
+        var v = stored;
         if v.kind == NUMBER {
             let pos = if mem.big { size - i - 1 } else { i };
             // splitToBytes uses the same long shift when writing wide values.
@@ -207,7 +216,7 @@ fn read(mem: Memory&, arg: Input) -> Value {
         if first && first.written != mem.epoch { return Value { v.bits, SUSPECT }; }
     }
     if v.kind == UNKNOWN && arg.id < 0x20000000 && width(arg.id) >= 2 {
-        return Value { 0, SYMBOL + arg.id };
+        return Value { 0, SYMBOL + arg.id, -width(arg.id) };
     }
     return v;
 }
@@ -272,13 +281,22 @@ fn calculate(op: i32, a: Value, b: Value, left: Input, right: Input, out: i32, s
     let unknown = Value { .. };
     if out == 0 { return unknown; }
     if (op == 26 || op == 20) && same { return number(0); }
-    if op == 1 || op == 67 { return a; }
+    if op == 1 { return a; }
+    if op == 67 {
+        // SEGMENTOP explicitly gives an existing symbolic offset the output width.
+        return if symbolic(a) && a.size >= 0 { Value { a.bits, a.kind, out } } else { a };
+    }
     if a.kind == UNKNOWN || a.kind == CALLEE || b.kind == CALLEE { return unknown; }
     let x = a.bits;
     let y = b.bits;
     let m = mask(out);
     if op == 17 || op == 18 {
-        if symbolic(a) { return unknown; }
+        if symbolic(a) {
+            // Extending an unresolved register creates a named symbolic space.
+            // An existing symbol keeps its actual width, even when written to
+            // a larger register and subsequently read back through a subregister.
+            return if a.size < 0 && -a.size < out { Value { a.bits, a.kind, out } } else { a };
+        }
         if op == 18 { return Value { (signed(x, size) as! u64) & m, a.kind }; }
         return Value { x & m, a.kind };
     }
@@ -291,7 +309,7 @@ fn calculate(op: i32, a: Value, b: Value, left: Input, right: Input, out: i32, s
     if op == 63 {
         if !numeric(b) || out > 8 { return unknown; }
         if symbolic(a) {
-            if y == 0 && out == sp_size { return a; }
+            if a.size >= 0 && y == 0 && out == sp_size { return a; }
             return unknown;
         }
         // SymbolicPropogator models even wide constants with a Java long.
@@ -306,9 +324,11 @@ fn calculate(op: i32, a: Value, b: Value, left: Input, right: Input, out: i32, s
         }
         let base = if symbolic(a) { a } else { b };
         let k = if symbolic(a) { y } else { x };
-        if op == 19 { return Value { (base.bits + k) & m, base.kind }; }
-        if op == 20 && symbolic(a) { return Value { (base.bits - k) & m, base.kind }; }
-        if op == 27 && (k & 1) == 0 { return Value { base.bits & k & m, base.kind }; }
+        let actual = if base.size == 0 { out } else if base.size < 0 { -base.size } else { base.size };
+        let limit = mask(actual);
+        if op == 19 { return Value { (base.bits + k) & limit, base.kind, actual }; }
+        if op == 20 && symbolic(a) { return Value { (base.bits - k) & limit, base.kind, actual }; }
+        if op == 27 && (base.size < 0 || (k & 1) == 0) { return Value { base.bits & k & limit, base.kind, actual }; }
         if op == 28 && k == 0 { return base; }
         return unknown;
     }

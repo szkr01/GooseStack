@@ -14,6 +14,7 @@
 
 - Keep full-width symbolic memory displacements from aliasing 32-bit stack offsets.
 - Match Stock when bitwise masks encounter suspect register constants.
+- Preserve narrow symbolic register values across extending writes and later subregister reads.
 
 ## [0.1.0-beta.3] - 2026-12-15
 
