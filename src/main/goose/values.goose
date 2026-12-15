@@ -22,11 +22,13 @@ fn byte_key(span: Span, index: i64) -> i64 {
 struct RamPage { offset: u64 = 0, space: i32 = 0 }
 fn hash(key: RamPage) -> u64 { return hash(key.offset) ^ hash(key.space); }
 struct RamSpace { unit: u64, mask: u64, bounded: bool, low: u64, high: u64 }
+struct MappedRegister { offset: u64, space: i32, size: i32 }
+fn hash(key: MappedRegister) -> u64 { return hash(key.offset) ^ hash(key.space) ^ hash(key.size); }
 struct Memory {
     big: bool, epoch: i32, saving: bool, next_symbol: i32,
     cells: dictionary<i64, Cell>&, trail: Change[>..<]&, callees: dictionary<u64, i64>&,
     pages: dictionary<RamPage, i64>&, page_addresses: const RamPage[:],
-    addressing: dictionary<i32, RamSpace>&,
+    addressing: dictionary<i32, RamSpace>&, mapped_registers: dictionary<MappedRegister, i32>&,
     ram_initial: dictionary<i64, Value>&, ram_bytes: dictionary<i64, u8>&,
     missing_ram: bool = false
 }

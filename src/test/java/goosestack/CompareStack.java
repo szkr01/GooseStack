@@ -148,6 +148,7 @@ public final class CompareStack {
                 "4e800020"
             });
             overlayComparison(workers);
+            mappedRegisterComparison(workers);
         }
         else {
             GhidraScriptUtil.acquireBundleHostReference();
@@ -449,6 +450,75 @@ public final class CompareStack {
                 }
             }
             System.out.println("PASS overlay control flow and initial memory");
+        }
+        finally {
+            b.dispose();
+        }
+    }
+
+    private static void mappedRegisterComparison(int workers) throws Exception {
+        var b = new ProgramBuilder("StackMappedRegisters", "avr8:LE:16:default", "gcc", null);
+        try {
+            Program p = b.getProgram();
+            var code = p.getAddressFactory().getDefaultAddressSpace();
+            Address caller = code.getAddress(0x1000);
+            Address target = code.getAddress(0x1100);
+            int tx = p.startTransaction("mapped register setup");
+            try {
+                p.getMemory().createInitializedBlock("text", caller, 0x200, (byte) 0, MONITOR, false);
+                String[] bodies = { "7fd009830895", "0895" };
+                for (int i = 0; i < bodies.length; i++) {
+                    Address start = i == 0 ? caller : target;
+                    byte[] bytes = HexFormat.of().parseHex(bodies[i]);
+                    p.getMemory().setBytes(start, bytes);
+                    var body = new AddressSet(start, start.add(bytes.length - 1));
+                    var disassemble = new DisassembleCommand(body, body, true);
+                    disassemble.enableCodeAnalysis(false);
+                    require(disassemble.applyTo(p), "mapped register disassembly failed");
+                    p.getFunctionManager().createFunction("mappedSample" + i, start, body, SourceType.ANALYSIS);
+                }
+                new SpecExtension(p).addReplaceCompilerSpecExtension("""
+                    <callfixup name="goose_avr_mapped_register">
+                      <pcode><body><![CDATA[
+                        Y = SP;
+                        X = 0x1c;
+                        local saved:2 = *[mem]:2 X;
+                        Y = 0;
+                        *[mem]:2 X = saved;
+                        SP = SP - 4;
+                      ]]></body></pcode>
+                    </callfixup>
+                    """, MONITOR);
+                p.getFunctionManager().getFunctionAt(target).setCallFixup("goose_avr_mapped_register");
+            }
+            finally {
+                p.endTransaction(tx, true);
+            }
+            depths(p, workers);
+            for (int flags = 0; flags < 4; flags++) {
+                List<String> expected = null;
+                for (Analyzer analyzer : List.of(new StackVariableAnalyzer(), new GooseStackAnalyzer())) {
+                    tx = p.startTransaction("mapped register comparison");
+                    try {
+                        run(p, analyzer, workers, flags, new AddressSet(caller));
+                        List<String> actual = snapshot(p);
+                        if (expected == null) {
+                            expected = actual;
+                            require(count(actual, "R ") > 0, "mapped register fixture did not produce a stack reference");
+                        }
+                        else {
+                            check(expected, actual);
+                            var stats = ((GooseStackAnalyzer) analyzer).statistics();
+                            require(stats.nativeFunctions() == 1 && stats.fallback().isEmpty(),
+                                "mapped registers did not run natively: " + stats);
+                        }
+                    }
+                    finally {
+                        p.endTransaction(tx, false);
+                    }
+                }
+            }
+            System.out.println("PASS byte-addressed mapped registers on word-addressed AVR8");
         }
         finally {
             b.dispose();

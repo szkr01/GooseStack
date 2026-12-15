@@ -63,6 +63,14 @@ fn access(mem: Memory&, frame: Frame&, words: const i32[:], code: Instruction[:]
         let bounds = mem.addressing.get(space);
         guard bounds else { abort("unknown RAM space"); }
         let physical = (addr.bits & bounds.mask) * bounds.unit;
+        if mem.mapped_registers.count > 0 {
+            let token = mem.mapped_registers.get(MappedRegister { physical, space, size });
+            if token {
+                if op.code == 2 { write(mem, op.b.id, read(mem, Input { token })); }
+                else { write(mem, token, read(mem, op.b)); }
+                return;
+            }
+        }
         if physical == 0 || physical == 0xffffffff || physical == 0xffffffffffffffff {
             if op.code == 2 { write(mem, op.b.id, Value { .. }); }
             return;
@@ -319,6 +327,14 @@ fn analyze(words: const i32[:], result: i32[>..]&) {
         let unit = r.word() as u64;
         addressing.insert(id, RamSpace { unit, r.wide(), r.word() != 0, r.wide(), r.wide() });
     }
+    var mapped_registers = dictionary<MappedRegister, i32> {};
+    let aliases = r.word();
+    for i in aliases {
+        let space = r.word();
+        let address = r.wide();
+        let token = r.word();
+        mapped_registers.insert(MappedRegister { address, space, width(token) }, token);
+    }
     let targets = r.word();
     for i in targets {
         let address = r.wide();
@@ -329,7 +345,7 @@ fn analyze(words: const i32[:], result: i32[>..]&) {
     }
     if r.at != words.len { abort("bad instruction packet"); }
     var mem = Memory { (flags & 8) != 0, 0, false, 0x30000000, cells, trail, callees, pages,
-        page_addresses, addressing, ram_initial, ram_bytes, .. };
+        page_addresses, addressing, mapped_registers, ram_initial, ram_bytes, .. };
     write(mem, sp, Value { 0, STACK });
     r.at = context_at;
     for i in context {

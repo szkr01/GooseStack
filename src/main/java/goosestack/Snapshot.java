@@ -45,6 +45,8 @@ final class Snapshot {
     }
     private final Map<AddressSpace, Bounds> memoryBounds = new HashMap<>();
     private final Set<AddressSpace> declaredSpaces = new LinkedHashSet<>();
+    private final List<Register> mappedRegisters = new ArrayList<>();
+    private final Map<Address, Integer> registerPages = new HashMap<>();
     private AddressSpace initialView;
     private final Map<PrototypeModel, Varnode[]> returns = new HashMap<>();
     private final Map<Address, Integer> pages = new HashMap<>();
@@ -74,6 +76,20 @@ final class Snapshot {
                 inlineFunctions.add(f);
             }
         }
+        for (Register reg : program.getLanguage().getRegisters()) {
+            if (reg.getAddress().isMemoryAddress() && !reg.isProcessorContext()) {
+                mappedRegisters.add(reg);
+            }
+        }
+        mappedRegisters.sort(Comparator.comparing(Register::getAddress));
+        for (Register reg : mappedRegisters) {
+            Address address = reg.getAddress();
+            Address page = address.subtract(address.getOffset() & 4095);
+            registerPages.computeIfAbsent(page, k -> registerPages.size());
+            if ((address.getOffset() & 4095) + reg.getMinimumByteSize() > 4096) {
+                registerPages.computeIfAbsent(page.addWrap(4096), k -> registerPages.size());
+            }
+        }
         for (var block : program.getMemory().getBlocks()) {
             Address low = block.getStart();
             memoryBounds.merge(low.getAddressSpace(), new Bounds(low.getOffset(), block.getEnd().getOffset()),
@@ -90,24 +106,45 @@ final class Snapshot {
         return (unique ? 0x40000000 : 0) | ((int) offset << 8) | size;
     }
 
-    private static int register(Register reg) {
+    private int register(Register reg) {
         if (reg == null) {
             return 0;
         }
-        if (!reg.getAddress().isRegisterAddress()) {
-            throw new Unsupported("memory-mapped registers");
+        return registerLocation(reg.getAddress(), reg.getMinimumByteSize());
+    }
+
+    private int registerLocation(Address address, int size) {
+        final int mappedStart = 0x100000;
+        if (address.isRegisterAddress()) {
+            if (!mappedRegisters.isEmpty() && address.getOffset() >= mappedStart) {
+                throw new Unsupported("register range overlaps mapped storage");
+            }
+            return location(address.getOffset(), size, false);
         }
-        return location(reg.getOffset(), reg.getMinimumByteSize(), false);
+        int offset = (int) address.getOffset() & 4095;
+        Address page = address.subtract(offset);
+        Integer index = registerPages.get(page);
+        if (index == null || (offset + size > 4096 &&
+            !Objects.equals(registerPages.get(page.addWrap(4096)), index + 1))) {
+            throw new Unsupported("unrepresentable mapped register");
+        }
+        return location(mappedStart + (long) index * 4096 + offset, size, false);
     }
 
     private int storage(Varnode node) {
         if (node == null) {
             return 0;
         }
-        if (node.isRegister() || node.isUnique()) {
-            return location(node.getOffset(), node.getSize(), node.isUnique());
+        if (node.isUnique()) {
+            return location(node.getOffset(), node.getSize(), true);
+        }
+        if (node.isRegister()) {
+            return registerLocation(node.getAddress(), node.getSize());
         }
         if (node.isAddress()) {
+            if (node.getAddress().getAddressSpace().hasMappedRegisters() && program.getRegister(node) != null) {
+                return registerLocation(node.getAddress(), node.getSize());
+            }
             declaredSpaces.add(node.getAddress().getAddressSpace());
             int index = (int) node.getOffset() & 4095;
             Address page = node.getAddress().subtract(index);
@@ -131,7 +168,7 @@ final class Snapshot {
         }
         else {
             int id = storage(node);
-            if (node != null && node.isAddress()) {
+            if (id >= 0x20000000 && id < 0x40000000) {
                 memoryInputs.putIfAbsent(id, node);
             }
             out.put(id);
@@ -320,7 +357,7 @@ final class Snapshot {
         count = out.size();
         out.put(0);
         for (Register reg : context) {
-            if (reg.isProcessorContext() || !reg.getAddress().isRegisterAddress()) {
+            if (reg.isProcessorContext()) {
                 continue;
             }
             RegisterValue value = program.getProgramContext().getRegisterValue(reg, f.getEntryPoint());
@@ -363,7 +400,10 @@ final class Snapshot {
                 throw new Unsupported("unrepresentable RAM input");
             }
             Varnode node = new Varnode(address, probe.width());
-            memoryInputs.putIfAbsent(storage(node), node);
+            int id = storage(node);
+            if (id >= 0x20000000 && id < 0x40000000) {
+                memoryInputs.putIfAbsent(id, node);
+            }
         }
         int spaces = out.size();
         out.put(0);
@@ -385,7 +425,7 @@ final class Snapshot {
                 }
                 Varnode node = new Varnode(address, width);
                 int id = storage(node);
-                if (memoryInputs.putIfAbsent(id, node) == null) {
+                if (id >= 0x20000000 && id < 0x40000000 && memoryInputs.putIfAbsent(id, node) == null) {
                     out.put(id);
                     memoryValue(out, node);
                 }
@@ -416,6 +456,17 @@ final class Snapshot {
             out.wide(limit == null ? 0 : limit.low());
             out.wide(limit == null ? 0 : limit.high());
         }
+        int aliases = out.size();
+        out.put(0);
+        for (Register reg : mappedRegisters) {
+            Address address = reg.getAddress();
+            if (declaredSpaces.contains(address.getAddressSpace())) {
+                out.put(address.getAddressSpace().getSpaceID());
+                out.wide(address.getOffset());
+                out.put(register(reg));
+            }
+        }
+        out.set(aliases, (out.size() - aliases - 1) / 4);
         // Keep numerically known function pointers usable in comparisons as well
         // as through register and memory copies leading to an indirect call.
         int table = out.size();
@@ -487,7 +538,10 @@ final class Snapshot {
             for (Reference ref : ins.getReferencesFrom()) {
                 if (ref.getReferenceType().isRead() && ref.getToAddress().isMemoryAddress()) {
                     Varnode node = new Varnode(ref.getToAddress(), loadWidth);
-                    memoryInputs.putIfAbsent(storage(node), node);
+                    int id = storage(node);
+                    if (id >= 0x20000000 && id < 0x40000000) {
+                        memoryInputs.putIfAbsent(id, node);
+                    }
                 }
             }
         }
@@ -564,7 +618,8 @@ final class Snapshot {
                     int spaceId = (int) op.getInput(0).getOffset();
                     var space = program.getAddressFactory().getAddressSpace(spaceId);
                     if (space == null || !space.isMemorySpace()) {
-                        throw new Unsupported("non-RAM load/store");
+                        throw new Unsupported("load/store in " +
+                            (space == null ? "unregistered space " + spaceId : space.getName()));
                     }
                     declaredSpaces.add(space);
                     out.put(spaceId);

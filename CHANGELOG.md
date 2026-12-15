@@ -31,5 +31,6 @@
 - Preserve concrete aliases across RAM pages even when the pages occur out of order in the function snapshot.
 - Fetch calculated RAM inputs on demand and retry only the affected functions before writing back.
 - Separate concrete RAM by address space, honor word-addressed memory, and resolve overlay branches and image reads.
+- Keep mapped register reads and writes coherent across direct operands and calculated addresses, including AVR8.
 - Finish each function before honoring cancellation, and reject malformed native replies before write-back.
 - Keep Stack enabled when the native engine is unavailable and support Windows PowerShell 5.1 setup.
