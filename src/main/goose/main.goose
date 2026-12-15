@@ -2,7 +2,7 @@ import os;
 import flow;
 
 extern fn stack_binary_stdio();
-let MAGIC = 0x32535347;
+let MAGIC = 0x33535347;
 struct Job { id: i32, words: i32[] }
 struct Reply { words: i32[] }
 

@@ -17,7 +17,9 @@ struct Change { key: i64, old: Cell }
 struct Memory {
     big: bool, epoch: i32, saving: bool, next_symbol: i32,
     cells: dictionary<i64, Cell>&, trail: Change[>..<]&, callees: dictionary<u64, i64>&,
-    pages: dictionary<u64, i64>&, missing_ram: bool = false,
+    pages: dictionary<u64, i64>&,
+    ram_initial: dictionary<i64, Value>&, ram_bytes: dictionary<i64, u8>&,
+    missing_ram: bool = false,
     ram_min: u64 = 0, ram_max: u64 = 0xffffffffffffffff
 }
 
@@ -75,6 +77,54 @@ fn store(mem: Memory&, base: i64, size: i32, epoch: i32, value: Value) {
     }
 }
 
+fn ram_initialize(mem: Memory&, id: i32, v: Value) {
+    let base = (id >> 8) as i64;
+    let size = width(id);
+    mem.ram_initial.insert((base << 8) + size, v);
+    if v.kind != NUMBER { return; }
+    for i in size {
+        let pos = if mem.big { size - i - 1 } else { i };
+        mem.ram_bytes.insert(base + i, (v.bits >> (8 * (pos & 7))) as! u8);
+    }
+}
+
+fn ram_load(mem: Memory&, base: i64, size: i32, check_missing: bool) -> Value {
+    let current = load(mem, base, size, 0);
+    if current.kind != UNKNOWN { return current; }
+
+    // A whole write of an unknown value also replaces the contents. Otherwise
+    // Ghidra falls back to original RAM, not a mix of initial and written bytes.
+    let first = mem.cells.get(base);
+    if first && first.value.kind == UNKNOWN && first.base == base && first.size == size {
+        var intact = true;
+        for i in 1..size {
+            let c = mem.cells.get(base + i);
+            if !c || c.written != first.written || c.base != base || c.value.kind != UNKNOWN {
+                intact = false;
+                break;
+            }
+        }
+        if intact { return Value { .. }; }
+    }
+    let initial = mem.ram_initial.get((base << 8) + size);
+    if initial { return initial; }
+    if size != 1 && size != 2 && size != 4 && size != 8 { return Value { .. }; }
+
+    // A different-width read can reuse bytes from a trusted read-only cell,
+    // but an all-zero value fetched from the image is never a known constant.
+    var bits: u64 = 0;
+    for i in size {
+        let byte = mem.ram_bytes.get(base + i);
+        if !byte {
+            if check_missing { mem.missing_ram = true; }
+            return Value { .. };
+        }
+        let pos = if mem.big { size - i - 1 } else { i };
+        bits |= (byte as u64) << (8 * pos);
+    }
+    return if bits != 0 { number(bits) } else { Value { .. } };
+}
+
 fn restore(mem: Memory&, mark: i64) {
     while mem.trail.len > mark {
         let change = mem.trail.pop();
@@ -87,6 +137,9 @@ fn read(mem: Memory&, arg: Input) -> Value {
     if arg.id < 0 { return number(arg.immediate & mask(width(arg.id))); }
     if arg.id == 0 { return Value { .. }; }
     let epoch: i32 = if arg.id >= 0x40000000 { mem.epoch } else { 0 };
+    if arg.id >= 0x20000000 && arg.id < 0x40000000 {
+        return ram_load(mem, arg.id >> 8, width(arg.id), false);
+    }
     let v = load(mem, arg.id >> 8, width(arg.id), epoch);
     // VarnodeContext marks register zero and -1 as suspect on the next
     // instruction. Copies of those values can be read whole but not split.

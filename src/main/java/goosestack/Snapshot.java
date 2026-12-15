@@ -32,6 +32,7 @@ final class Snapshot {
     private final Program program;
     private final Register sp;
     private final boolean x86;
+    private final boolean modeMarkerIsNoop;
     private final int flags;
     private final PrototypeModel defaultModel;
     private final Register[] context;
@@ -51,7 +52,9 @@ final class Snapshot {
         this.program = program;
         sp = program.getCompilerSpec().getStackPointer();
         defaultModel = program.getCompilerSpec().getDefaultCallingConvention();
-        x86 = program.getLanguage().getProcessor().toString().equals("x86");
+        String processor = program.getLanguage().getProcessor().toString();
+        x86 = processor.equals("x86");
+        modeMarkerIsNoop = processor.equals("ARM") || processor.equals("MIPS");
         flags = (locals ? 1 : 0) | (params ? 2 : 0) | (program.getLanguage().isBigEndian() ? 8 : 0)
             | (traceDepths ? 16 : 0);
         context = program.getProgramContext().getRegistersWithValues();
@@ -194,14 +197,15 @@ final class Snapshot {
         List<Instruction> code = new ArrayList<>();
         Map<Address, Integer> indices = new HashMap<>();
         int previous = 0, repeated = 0;
-        boolean checkRuns = false;
+        boolean checkRuns = false, hasDelay = false;
         for (Instruction ins : program.getListing().getInstructions(f.getBody(), true)) {
             if ((code.size() & 255) == 0) {
                 monitor.checkCancelled();
             }
-            if (code.size() == MAX_INSTRUCTIONS || ins.getPrototype().hasDelaySlots()) {
-                throw new Unsupported("instruction limit or delay slot");
+            if (code.size() == MAX_INSTRUCTIONS) {
+                throw new Unsupported("instruction limit");
             }
+            hasDelay |= ins.getPrototype().hasDelaySlots();
             int prototype = ins.getPrototype().hashCode();
             repeated = previous == prototype ? repeated + 1 : 1;
             previous = prototype;
@@ -216,7 +220,7 @@ final class Snapshot {
             throw new Unsupported("missing entry");
         }
         StackFrame frame = f.getStackFrame();
-        int jobFlags = flags | (frame.growsNegative() ? 4 : 0) | (checkRuns ? 32 : 0);
+        int jobFlags = flags | (frame.growsNegative() ? 4 : 0) | (checkRuns ? 32 : 0) | (hasDelay ? 64 : 0);
         out.put(jobFlags);
         out.put(register(sp));
         out.put(frame.getParameterOffset());
@@ -263,7 +267,7 @@ final class Snapshot {
                     out.put(ins.toString().hashCode());
                 }
             }
-            instruction(out, ins, indices);
+            instruction(out, ins, indices, hasDelay);
         }
         out.wide(minAddress);
         out.wide(maxAddress);
@@ -322,11 +326,24 @@ final class Snapshot {
         return offset >= -65536 && offset <= 2048;
     }
 
-    private void instruction(Packet out, Instruction ins, Map<Address, Integer> indices) {
+    private void instruction(Packet out, Instruction ins, Map<Address, Integer> indices, boolean hasDelay) {
         FlowType flow = ins.getFlowType();
         Address fall = ins.getFallThrough();
         out.put(fall == null ? -1 : indices.getOrDefault(fall, -1));
         out.put((flow.isTerminal() ? 1 : 0) | (flow.isCall() ? 2 : 0));
+        if (hasDelay) {
+            int delayed = -1;
+            if (ins.getPrototype().hasDelaySlots()) {
+                var slot = ins.getNext();
+                if (ins.getDelaySlotDepth() != 1 || slot == null || !slot.isInDelaySlot() ||
+                        !slot.getMinAddress().equals(ins.getMaxAddress().next()) ||
+                        !indices.containsKey(slot.getMinAddress()) || !slot.getFlowType().isFallthrough()) {
+                    throw new Unsupported("nonstandard delay slot");
+                }
+                delayed = indices.get(slot.getMinAddress());
+            }
+            out.put(delayed);
+        }
         String mnemonic = x86 ? ins.getMnemonicString() : "";
         boolean lea = mnemonic.equals("LEA");
         out.put(lea ? register(ins.getRegister(0)) : 0);
@@ -497,8 +514,8 @@ final class Snapshot {
             return true;
         }
         String name = program.getLanguage().getUserDefinedOpName(id);
-        // ARM.cspec defines this mode marker as a no-op (r0 = r0).
-        if (name.equals("setISAMode") && program.getLanguage().getProcessor().toString().equals("ARM")) {
+        // ARM and MIPS define this marker as an incidental self-copy.
+        if (name.equals("setISAMode") && modeMarkerIsNoop) {
             return false;
         }
         return program.getCompilerSpec().getPcodeInjectLibrary()

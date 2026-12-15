@@ -43,7 +43,7 @@ fn call(mem: Memory&, sp: i32, words: const i32[:], op: Op) {
     }
 }
 
-fn access(mem: Memory&, frame: Frame&, words: const i32[:], pc: i32, ins: Instruction, op: Op) {
+fn access(mem: Memory&, frame: Frame&, words: const i32[:], code: Instruction[:], pc: i32, op: Op) {
     let addr = read(mem, op.a);
     let size = width(op.b.id);
     if numeric(addr) {
@@ -65,16 +65,8 @@ fn access(mem: Memory&, frame: Frame&, words: const i32[:], pc: i32, ins: Instru
             let v = read(mem, op.b);
             store(mem, base, size, 0, v);
         } else {
-            let v = load(mem, base, size, 0);
-            if v.kind == UNKNOWN && addr.bits >= mem.ram_min && addr.bits <= mem.ram_max {
-                // Unseen RAM is not the same as a known, untrusted initial value.
-                // Ask Ghidra to handle this function rather than guessing.
-                for i in size {
-                    let c = mem.cells.get(base + i);
-                    if !c || c.size == 0 { mem.missing_ram = true; return; }
-                }
-            }
-            write(mem, op.b.id, v);
+            let check_missing = addr.bits >= mem.ram_min && addr.bits <= mem.ram_max;
+            write(mem, op.b.id, ram_load(mem, base, size, check_missing));
         }
         return;
     }
@@ -82,7 +74,7 @@ fn access(mem: Memory&, frame: Frame&, words: const i32[:], pc: i32, ins: Instru
         if op.code == 2 { write(mem, op.b.id, Value { .. }); }
         return;
     }
-    if addr.kind == STACK { reference(frame, mem, words, ins, pc, addr.bits); }
+    if addr.kind == STACK { reference(frame, mem, words, code, pc, addr.bits); }
     if op.code == 2 {
         var v = load(mem, memory_key(addr), size, 0);
         if numeric(v) && (v.bits == 0 || v.bits == 0xffffffffffffffff) {
@@ -160,7 +152,7 @@ fn walk(words: const i32[:], code: Instruction[:], ops: Op[:], entry: i32, sp: i
                 let op = ops[at];
                 at++;
                 if op.code == 2 || op.code == 3 {
-                    access(mem, frame, words, pc, ins, op);
+                    access(mem, frame, words, code, pc, op);
                     if mem.missing_ram { return false; }
                 } else if op.code == 4 || op.code == 5 {
                     let cond = read(mem, op.a);
@@ -205,6 +197,7 @@ fn walk(words: const i32[:], code: Instruction[:], ops: Op[:], entry: i32, sp: i
                 if extra >= 16 || (ins.flags & 2) != 0 { break; }
             }
             visited[pc] = true;
+            if ins.delayed >= 0 { visited[ins.delayed] = true; }
             first = false;
             pc = next;
         }
@@ -232,7 +225,10 @@ fn analyze(words: const i32[:], result: i32[>..]&) {
     var trail: Change[>..<] = [];
     var callees = dictionary<u64, i64> {};
     var pages = dictionary<u64, i64> {};
-    var mem = Memory { (flags & 8) != 0, 0, false, 0x30000000, cells, trail, callees, pages };
+    var ram_initial = dictionary<i64, Value> {};
+    var ram_bytes = dictionary<i64, u8> {};
+    var mem = Memory { (flags & 8) != 0, 0, false, 0x30000000, cells, trail, callees, pages,
+        ram_initial, ram_bytes };
     write(mem, sp, Value { 0, STACK });
     let context = r.word();
     for i in context {
@@ -241,14 +237,14 @@ fn analyze(words: const i32[:], result: i32[>..]&) {
     }
     var code: Instruction[>..] = [];
     var ops: Op[>..] = [];
-    instructions(r, count, (flags & 32) != 0, code, ops);
+    instructions(r, count, flags, code, ops);
     mem.ram_min = r.wide();
     mem.ram_max = r.wide();
     let initial = r.word();
     for i in initial {
         let id = r.word();
         let arg = r.input();
-        write(mem, id, read(mem, arg));
+        ram_initialize(mem, id, read(mem, arg));
     }
     let mapped = r.word();
     for i in mapped {

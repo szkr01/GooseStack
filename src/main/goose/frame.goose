@@ -90,8 +90,7 @@ fn record(frame: Frame&, pc: i32, operand: i32, raw: u64, size: i32, primary: i3
     merge(frame.slots, Slot { offset, size, param });
 }
 
-fn reference(frame: Frame&, mem: Memory&, words: const i32[:], ins: Instruction, pc: i32, raw: u64) {
-    if (ins.flags & 1) != 0 { return; }
+fn reference_operand(frame: Frame&, mem: Memory&, words: const i32[:], ins: Instruction, pc: i32, raw: u64) -> bool {
     var pos = ins.operands;
     let target = raw as! i32;
     for operand: i32 in 0..ins.count {
@@ -112,8 +111,19 @@ fn reference(frame: Frame&, mem: Memory&, words: const i32[:], ins: Instruction,
             }
             if total as! i32 == target || (total & 65535) as i32 == target {
                 record(frame, pc, operand, raw, ins.access, primary);
-                return;
+                return true;
             }
         }
+    }
+    return false;
+}
+
+fn reference(frame: Frame&, mem: Memory&, words: const i32[:], code: Instruction[:], pc: i32, raw: u64) {
+    let ins = code[pc];
+    if (ins.flags & 1) != 0 { return; }
+    // SLEIGH includes the slot's P-code in its owner. If the owner has no
+    // matching operand, Stack associates the reference with the following slot.
+    if !reference_operand(frame, mem, words, ins, pc, raw) && ins.delayed >= 0 {
+        reference_operand(frame, mem, words, code[ins.delayed], ins.delayed, raw);
     }
 }

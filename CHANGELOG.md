@@ -10,6 +10,8 @@
 - Parallel Goose engine for P-code flow, stack memory, call effects, operand references and frame layout.
 - Packaged-extension comparisons against Ghidra Stack, including depth traces and timed rollback trials.
 - Windows and Linux x86-64 builds, a headless analyzer switch and a multi-batch benchmark.
+- Single-instruction MIPS delay-slot support, including conditional branches, branch-likely and calls.
+- Isolated package smoke testing on Linux.
 
 ### Changed
 
@@ -21,5 +23,6 @@
 - Preserve undefined variable types and reject stack slots crossing offset zero before merging.
 - Track concrete memory aliases, indirect imports, register widths and repeated-instruction limits.
 - Match Ghidra's constant folding when a wide register is saved to the stack and reloaded in parts.
+- Keep initial RAM separate from function writes, and do not treat zero bytes read from the image as constants.
 - Finish each function before honoring cancellation, and reject malformed native replies before write-back.
 - Keep Stack enabled when the native engine is unavailable and support Windows PowerShell 5.1 setup.

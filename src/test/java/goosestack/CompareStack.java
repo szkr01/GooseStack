@@ -84,7 +84,13 @@ public final class CompareStack {
                 // VarnodeContext folds both halves of a 16-byte register into a Java long.
                 // Reload both lanes, add them, and use the sum as a stack displacement.
                 "b80100000066480f6ec0b80200000066480f6ec8660f6cc10f114424d0" +
-                    "488b4c24d0488b5424d84801d14889e24801ca8b42e8c3"
+                    "488b4c24d0488b5424d84801d14889e24801ca8b42e8c3",
+                // A zero byte of a nonzero read-only word is still not a known value.
+                "488b042500600000b9016000000fb6014889e24829c28b42f8c3",
+                // An incomplete transient write must not be blended into initial RAM.
+                "b908600000c601028b0425086000004889e24829c28b42f8c3",
+                // A complete write of zero is distinct from zero-initialized memory.
+                "b901600000c601000fb6014889e24829c28b42f8c3"
             });
             fixtures(ProgramBuilder._X86, "windows", workers, new String[] {
                 "5589e583ec108b45088945fc8b45fcc9c3",
@@ -105,6 +111,17 @@ public final class CompareStack {
             });
             fixtures(ProgramBuilder._ARM, null, workers, new String[] {
                 "00482de90db0a0e110d04de204008de504009de510d08de20088bde8"
+            });
+            fixtures(ProgramBuilder._MIPS, null, workers, new String[] {
+                "27bdffe0afa400108fa2001003e0000827bd0020",
+                // Unconditional branch owns a store in its delay slot.
+                "27bdffe010000003afa40010afa50014afa600188fa2001003e0000827bd0020",
+                // Both arms share the store in a conditional branch's delay slot.
+                "27bdffe010800003afa50010afa6000c8fa7000c8fa2001003e0000827bd0020",
+                // A call runs its delay slot before applying the callee's effects.
+                "27bdffe0afbf001c0c000400afa400108fa200108fbf001c03e0000827bd0020",
+                // A branch-likely skips its delay slot on the fallthrough path.
+                "27bdffe050800003afa50010afa6000c8fa7000c8fa2001003e0000827bd0020"
             });
             fixtures(ProgramBuilder._PPC_32, null, workers, new String[] {
                 "9421ffe09061000880610008382100204e800020"
@@ -136,7 +153,11 @@ public final class CompareStack {
             Program p = b.getProgram();
             b.createMemory("text", "1000", bytes.length * 256);
             b.createMemory("data", "4000", 8192);
+            b.createMemory("readonly", "6000", 4096);
             int setup = p.startTransaction("setup");
+            Address ro = p.getAddressFactory().getDefaultAddressSpace().getAddress(0x6000);
+            p.getMemory().setBytes(ro, new byte[] {1, 0, 2, 3, 0, 0, 0, 0, 1, 0, 0, 0});
+            p.getMemory().getBlock(ro).setWrite(false);
             for (int i = 0; i < bytes.length; i++) {
                 byte[] data = HexFormat.of().parseHex(bytes[i]);
                 Address start = p.getAddressFactory().getDefaultAddressSpace().getAddress(0x1000 + i * 256);

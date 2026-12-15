@@ -40,7 +40,7 @@ To switch back, turn GooseStack off and Stack on. Changing analyzers does not un
 
 Java collects function P-code, control flow, memory and calling conventions in batches. The native process analyzes functions in parallel without accessing the program database. Java validates each reply before applying it, and observes cancellation between function updates.
 
-Like Stack, GooseStack skips thunks and functions whose stack variables already have references. Unsupported functions (for example, delay slots, overlays, unresolved memory inputs or size limits) use Ghidra's stack command. If the program contains an inline function, the entire selection uses the stock analyzer because caller analysis can update callee references. The analysis log reports these compatibility paths. Native process errors and invalid replies are failures, not reasons to silently switch engines.
+Like Stack, GooseStack skips thunks and functions whose stack variables already have references. Unsupported functions (for example, nonstandard delay slots, overlays, unresolved memory inputs or size limits) use Ghidra's stack command. If the program contains an inline function, the entire selection uses the stock analyzer because caller analysis can update callee references. The analysis log reports these compatibility paths. Native process errors and invalid replies are failures, not reasons to silently switch engines.
 
 ## Verify and benchmark
 
@@ -50,7 +50,7 @@ gradle compareStack -Pworkload -Pdepths -Prounds=7 -Pworkers=2
 gradle compareStack -Pbinary=/path/to/binary -Pflags=1 -Pdepths -Prounds=7 -Pworkers=2
 ```
 
-- `check` tests the packaged extension on x86, x86-64, ARM, AArch64 and PowerPC fixtures with all four variable-creation settings. It also exercises cancellation and malformed replies.
+- `check` tests the packaged extension on x86, x86-64, ARM, AArch64, MIPS and PowerPC fixtures with all four variable-creation settings. It also exercises cancellation and malformed replies.
 - `-Pworkload` builds a synthetic 1,201-function DLL or shared object. Use `-Pbinary` instead for your own file. `-Pflags` selects references only (0), locals (1), parameters (2) or both (3).
 - Each trial runs both analyzers on the same program, rolling back the database after each pass. The comparison checks references, variables, frame metadata and stack-depth overrides. `-Pdepths` also compares instruction-level stack depths and reports skipped functions.
 - Timings cover the analyzer pass, not import or total auto analysis. The harness discards a warm-up pair, alternates execution order and reports medians. Native process startup can outweigh the savings on small inputs.
@@ -59,6 +59,12 @@ On Windows, the following smoke test installs the ZIP in isolated settings and r
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File tools/smoke.ps1
+```
+
+On Linux, run the equivalent check with the native package and `wc`:
+
+```sh
+bash tools/smoke.sh
 ```
 
 See [CHANGELOG.md](CHANGELOG.md) and [third-party notices](THIRD_PARTY.md).

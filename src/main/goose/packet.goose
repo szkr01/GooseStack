@@ -6,7 +6,7 @@ struct Reader { words: const i32[:], at: i64 }
 struct Op { code: i32, dest: i32, a: Input, b: Input, data: i64 }
 struct Instruction {
     first: i64, end: i64, next: i32, flags: i32, lea: i32,
-    operands: i64, count: i32, access: i32, prototype: i32, byte_hash: i32
+    operands: i64, count: i32, access: i32, prototype: i32, byte_hash: i32, delayed: i32 = -1
 }
 
 fn word(r: Reader&) -> i32 {
@@ -35,15 +35,16 @@ fn input(r: Reader&) -> Input {
     return Input { id };
 }
 
-fn instructions(r: Reader&, n: i32, check_runs: bool, code: Instruction[>..]&, ops: Op[>..]&) {
+fn instructions(r: Reader&, n: i32, flags: i32, code: Instruction[>..]&, ops: Op[>..]&) {
     for i in n {
         var ins = Instruction { first: ops.len, .. };
-        if check_runs {
+        if (flags & 32) != 0 {
             ins.prototype = r.word();
             ins.byte_hash = r.word();
         }
         ins.next = r.word();
         ins.flags = r.word();
+        if (flags & 64) != 0 { ins.delayed = r.word(); }
         ins.lea = r.word();
         ins.count = r.word();
         ins.operands = r.at;
