@@ -6,7 +6,7 @@ import java.util.Arrays;
 
 /** Little-endian words. Offsets and lengths in this class count words, not bytes. */
 final class Packet {
-    static final int MAGIC = 0x3e535347; // GSS> (runtime compiler input requests)
+    static final int MAGIC = 0x3f535347; // GSS? (detached delay operands)
     static final int MAX_BYTES = 32 << 20;
     private ByteBuffer data = ByteBuffer.allocate(65536).order(ByteOrder.LITTLE_ENDIAN);
 

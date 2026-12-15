@@ -72,17 +72,16 @@ public final class GooseStackAnalyzer extends AbstractAnalyzer {
         last = new Statistics(0, 0, 0, Map.of());
         monitor.checkCancelled();
         var snapshot = new Snapshot(program, locals, params);
-        Iterator<Function> functions = program.getFunctionManager().getFunctionsOverlapping(set);
-        if (snapshot.hasInlineFunctions()) {
-            // A caller can create references in an inline callee's body. Re-read
-            // the database at inline boundaries in the stock single-worker order.
-            Set<Address> locations = new HashSet<>();
-            while (functions.hasNext()) {
-                monitor.checkCancelled();
-                locations.add(functions.next().getEntryPoint());
-            }
-            functions = locations.stream().map(program.getFunctionManager()::getFunctionAt).iterator();
+        // Match Stack's single-worker order whenever a function can write
+        // references in an inline body or a detached, separately owned slot.
+        Map<Address, Function> locations = new HashMap<>();
+        var overlapping = program.getFunctionManager().getFunctionsOverlapping(set);
+        while (overlapping.hasNext()) {
+            monitor.checkCancelled();
+            Function function = overlapping.next();
+            locations.put(function.getEntryPoint(), function);
         }
+        Iterator<Function> functions = locations.values().iterator();
         monitor.initialize(program.getFunctionManager().getFunctionCount());
         Map<String, Integer> fallback = new TreeMap<>();
         int completed = 0, skipped = 0, batches = 0;
@@ -110,14 +109,14 @@ public final class GooseStackAnalyzer extends AbstractAnalyzer {
                 try {
                     packet.put(0);
                     Snapshot.Job job = snapshot.write(packet, f, stack, monitor);
-                    if (job.inlineScope() && !jobs.isEmpty()) {
+                    if (job.sharedWrites() && !jobs.isEmpty()) {
                         packet.truncate(pos);
                         deferred = f;
                         break;
                     }
                     jobs.add(job);
                     packet.set(pos, packet.size() - pos - 1);
-                    if (job.inlineScope()) {
+                    if (job.sharedWrites()) {
                         break;
                     }
                 }
@@ -130,13 +129,13 @@ public final class GooseStackAnalyzer extends AbstractAnalyzer {
                         skipped++;
                         continue;
                     }
-                    if (snapshot.hasInlineFunctions() && !jobs.isEmpty()) {
+                    if (snapshot.mayWriteAnotherFunction() && !jobs.isEmpty()) {
                         deferred = f;
                         break;
                     }
                     compatibility.add(f);
                     fallback.merge(e.getMessage(), 1, Integer::sum);
-                    if (snapshot.hasInlineFunctions()) {
+                    if (snapshot.mayWriteAnotherFunction()) {
                         break;
                     }
                 }

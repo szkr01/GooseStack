@@ -6,7 +6,7 @@ extern fn stack_read_frame_size() -> i32;
 extern fn stack_read_frame(data: u8[:]) -> bool;
 extern fn stack_write_frame_size(size: i32) -> bool;
 
-let MAGIC = 0x3e535347;
+let MAGIC = 0x3f535347;
 let MAX_PACKET = 33554432;
 struct Job { id: i32, words: i32[] }
 struct Reply { words: i32[] }

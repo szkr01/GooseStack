@@ -20,6 +20,7 @@ final class Snapshot {
     static final int NO_REFERENCE = Integer.MIN_VALUE;
     static final int BLOCKED = Integer.MAX_VALUE;
     static final int MAX_INSTRUCTIONS = 1 << 18;
+    private static final int OPERANDS_ONLY = 8;
 
     static final class Unsupported extends RuntimeException {
         Unsupported(String reason) {
@@ -28,7 +29,11 @@ final class Snapshot {
     }
 
     record Job(Function function, List<Instruction> instructions, List<Variable> existing, int flags,
-            boolean inlineScope, Set<Integer> inheritedOffsets) {}
+            boolean inlineScope, boolean detachedOperands, int tracedInstructions, Set<Integer> inheritedOffsets) {
+        boolean sharedWrites() {
+            return inlineScope || detachedOperands;
+        }
+    }
 
     private final Program program;
     private final Register sp;
@@ -58,6 +63,7 @@ final class Snapshot {
     private boolean loadsPointers;
     private boolean hasIndirectCalls;
     private boolean inGuardedInstruction;
+    private boolean detachedOperands;
     private Set<Integer> inheritedOffsets;
 
     Snapshot(Program program, boolean locals, boolean params) {
@@ -253,6 +259,10 @@ final class Snapshot {
         return !inlineFunctions.isEmpty();
     }
 
+    boolean mayWriteAnotherFunction() {
+        return hasInlineFunctions() || detachedOperands;
+    }
+
     private List<Function> collectBodies(Function root, TaskMonitor monitor,
             Map<Address, List<WriteBack.DynamicProbe>> payloadInputs) throws CancelledException {
         List<Function> bodies = new ArrayList<>();
@@ -311,6 +321,7 @@ final class Snapshot {
         loadsPointers = false;
         hasIndirectCalls = false;
         inGuardedInstruction = false;
+        detachedOperands = false;
         inheritedOffsets = null;
         if (sp == null || sp.getBitLength() > 64 || defaultModel == null ||
                 !program.getLanguage().supportsPcode()) {
@@ -351,6 +362,34 @@ final class Snapshot {
                 if (target != null) {
                     inlineEntries.put(body.getEntryPoint(), target);
                 }
+            }
+        }
+        int traced = code.size();
+        Map<Address, Integer> detached = new HashMap<>();
+        if (hasDelay) {
+            // Stock may use the next instruction's operands even though that
+            // instruction belongs to another function and is not walked here.
+            for (int i = 0; i < traced; i++) {
+                if ((i & 255) == 0) {
+                    monitor.checkCancelled();
+                }
+                Instruction owner = code.get(i);
+                if (!owner.getPrototype().hasDelaySlots() || owner.getFlowType().isTerminal()) {
+                    continue;
+                }
+                Instruction slot = owner.getNext();
+                if (slot == null || !slot.getMinAddress().equals(owner.getMaxAddress().next()) ||
+                    slot.getNumOperands() == 0 || indices.containsKey(slot.getMinAddress()) ||
+                    detached.containsKey(slot.getMinAddress()) ||
+                    program.getFunctionManager().getFunctionContaining(slot.getMinAddress()) == null) {
+                    continue;
+                }
+                if (code.size() == MAX_INSTRUCTIONS) {
+                    throw new Unsupported("instruction limit");
+                }
+                detached.put(slot.getMinAddress(), code.size());
+                code.add(slot);
+                detachedOperands = true;
             }
         }
         Integer entry = indices.get(f.getEntryPoint());
@@ -414,7 +453,13 @@ final class Snapshot {
                     out.put(ins.toString().hashCode());
                 }
             }
-            instruction(out, ins, indices, hasDelay, payloadInputs.getOrDefault(ins.getMinAddress(), List.of()));
+            if (i >= traced) {
+                operandOnly(out, ins);
+            }
+            else {
+                instruction(out, ins, indices, detached, hasDelay,
+                    payloadInputs.getOrDefault(ins.getMinAddress(), List.of()));
+            }
         }
         for (var probe : probes) {
             var space = program.getAddressFactory().getAddressSpace(probe.space());
@@ -528,7 +573,7 @@ final class Snapshot {
             }
         }
         out.set(table, targets);
-        return new Job(f, code, existing, jobFlags, inlineScope,
+        return new Job(f, code, existing, jobFlags, inlineScope, detachedOperands, traced,
             inheritedOffsets == null ? Set.of() : Set.copyOf(inheritedOffsets));
     }
 
@@ -545,15 +590,15 @@ final class Snapshot {
         return offset >= -65536 && offset <= 2048;
     }
 
-    private void instruction(Packet out, Instruction ins, Map<Address, Integer> indices, boolean hasDelay,
-            List<WriteBack.DynamicProbe> payloadInputs) {
+    private void instruction(Packet out, Instruction ins, Map<Address, Integer> indices,
+            Map<Address, Integer> detached, boolean hasDelay, List<WriteBack.DynamicProbe> payloadInputs) {
         FlowType flow = ins.getFlowType();
         Address fall = ins.getFallThrough();
         out.put(fall == null ? -1 : indices.getOrDefault(fall, -1));
         int insFlags = out.size();
         out.put((flow.isTerminal() ? 1 : 0) | (flow.isCall() ? 2 : 0));
         if (hasDelay) {
-            delaySlots(out, ins, indices, flow);
+            delaySlots(out, ins, indices, detached, flow);
         }
         String mnemonic = x86 ? ins.getMnemonicString() : "";
         boolean lea = mnemonic.equals("LEA");
@@ -592,38 +637,7 @@ final class Snapshot {
             }
         }
         int operands = memory && !flow.isTerminal() ? ins.getNumOperands() : 0;
-        out.put(operands);
-        for (int i = 0; i < operands; i++) {
-            Reference ref = ins.getPrimaryReference(i);
-            Register pop = mnemonic.equals("POP") ? ins.getRegister(i) : null;
-            if (pop != null && pop.getName().contains("BP")) {
-                out.put(BLOCKED);
-            }
-            else if (ref instanceof StackReference sr &&
-                    program.getReferenceManager().getReferencedVariable(ref) == null) {
-                int prior = sr.getStackOffset();
-                if (prior == NO_REFERENCE || prior == BLOCKED) {
-                    throw new Unsupported("sentinel-valued existing reference");
-                }
-                inheritOffset(prior);
-                out.put(prior);
-            }
-            else {
-                out.put(ref == null ? NO_REFERENCE : BLOCKED);
-            }
-            int at = out.size();
-            out.put(0);
-            for (Object part : ins.getOpObjects(i)) {
-                if (part instanceof Register r) {
-                    out.put(register(r));
-                }
-                else if (part instanceof Scalar s) {
-                    out.put(0);
-                    out.put((int) s.getSignedValue());
-                }
-            }
-            out.set(at, out.size() - at - 1);
-        }
+        writeOperands(out, ins, mnemonic, operands);
         out.put(ops.length);
         for (PcodeOp op : ops) {
             int type = op.getOpcode();
@@ -744,7 +758,64 @@ final class Snapshot {
         inGuardedInstruction = false;
     }
 
-    private void delaySlots(Packet out, Instruction ins, Map<Address, Integer> indices, FlowType flow) {
+    private void writeOperands(Packet out, Instruction ins, String mnemonic, int operands) {
+        out.put(operands);
+        for (int i = 0; i < operands; i++) {
+            Reference ref = ins.getPrimaryReference(i);
+            Register pop = mnemonic.equals("POP") ? ins.getRegister(i) : null;
+            if (pop != null && pop.getName().contains("BP")) {
+                out.put(BLOCKED);
+            }
+            else if (ref instanceof StackReference sr &&
+                    program.getReferenceManager().getReferencedVariable(ref) == null) {
+                int prior = sr.getStackOffset();
+                if (prior == NO_REFERENCE || prior == BLOCKED) {
+                    throw new Unsupported("sentinel-valued existing reference");
+                }
+                inheritOffset(prior);
+                out.put(prior);
+            }
+            else {
+                out.put(ref == null ? NO_REFERENCE : BLOCKED);
+            }
+            int at = out.size();
+            out.put(0);
+            for (Object part : ins.getOpObjects(i)) {
+                if (part instanceof Register r) {
+                    out.put(register(r));
+                }
+                else if (part instanceof Scalar s) {
+                    out.put(0);
+                    out.put((int) s.getSignedValue());
+                }
+            }
+            out.set(at, out.size() - at - 1);
+        }
+    }
+
+    private void operandOnly(Packet out, Instruction instruction) {
+        // No control-flow edge targets this synthetic record.
+        out.put(-1);          // next
+        out.put(OPERANDS_ONLY);
+        out.put(-1);          // first attached delay
+        out.put(0);           // delay list length
+        out.put(0);           // LEA register
+        writeOperands(out, instruction, x86 ? instruction.getMnemonicString() : "", instruction.getNumOperands());
+        out.put(0);           // no executable P-code
+        int access = 0;
+        for (PcodeOp op : instruction.getPcode(true)) {
+            if (op.getOpcode() == PcodeOp.LOAD) {
+                access = op.getOutput().getSize();
+            }
+            else if (op.getOpcode() == PcodeOp.STORE) {
+                access = op.getInput(2).getSize();
+            }
+        }
+        out.put(access);      // Stock uses the last raw LOAD/STORE to size the slot.
+    }
+
+    private void delaySlots(Packet out, Instruction ins, Map<Address, Integer> indices,
+            Map<Address, Integer> detached, FlowType flow) {
         int first = out.size();
         out.put(-1);
         out.put(0);
@@ -765,10 +836,13 @@ final class Snapshot {
                 }
                 out.put(index);
             }
-            else if (j == 0 && !flow.isTerminal()) {
-                // Stack tests the first slot's operands even if the location
-                // is not in its restricted function body.
-                throw new Unsupported("nonterminal delay operand outside the function");
+            else if (j == 0 && !flow.isTerminal() && slot.getNumOperands() != 0) {
+                Integer operandIndex = detached.get(slot.getMinAddress());
+                if (operandIndex == null) {
+                    // Ghidra cannot attach a stack reference to an unowned instruction.
+                    throw new Unsupported("unowned nonterminal delay operand");
+                }
+                out.set(first, operandIndex);
             }
             expected = slot.getMaxAddress().next();
             slot = slot.getNext();

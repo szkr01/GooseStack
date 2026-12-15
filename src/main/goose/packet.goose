@@ -141,6 +141,7 @@ fn instructions(r: Reader&, n: i32, flags: i32, code: Instruction[>..]&, ops: Op
             }
             ops.push(op);
         }
+        if (ins.flags & 8) != 0 { ins.access = r.word(); }  // detached delay operands only
         ins.end = ops.len;
         code.push(ins);
     }

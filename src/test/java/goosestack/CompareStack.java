@@ -163,6 +163,7 @@ public final class CompareStack {
                 // The return's decoded delay slot lies outside the function body.
                 "27bdffe0afa400108fa2001003e0000827bd0020"
             });
+            detachedDelayComparison(workers);
             fixtures(ProgramBuilder._PPC_32, null, workers, new String[] {
                 "9421ffe09061000880610008382100204e800020"
             });
@@ -572,6 +573,60 @@ public final class CompareStack {
                     p.endTransaction(tx, false);
                 }
             }
+        }
+    }
+
+    private static void detachedDelayComparison(int workers) throws Exception {
+        var builder = new ProgramBuilder("StackDetachedDelay", ProgramBuilder._MIPS, null, null);
+        try {
+            Program p = builder.getProgram();
+            var space = p.getAddressFactory().getDefaultAddressSpace();
+            byte[] bytes = HexFormat.of().parseHex(
+                "27bdffe010800003afa50010afa6000c8fa7000c8fa2001003e0000827bd0020");
+            builder.createMemory("text", "1000", bytes.length);
+            Address start = space.getAddress(0x1000);
+            Address delay = start.add(8);
+            int setup = p.startTransaction("detached delay setup");
+            try {
+                p.getMemory().setBytes(start, bytes);
+                var body = new AddressSet(start, start.add(bytes.length - 1));
+                var disassemble = new DisassembleCommand(body, body, true);
+                disassemble.enableCodeAnalysis(false);
+                require(disassemble.applyTo(p), "detached delay disassembly failed");
+                body.delete(delay, delay.add(3));
+                var functions = p.getFunctionManager();
+                functions.createFunction("delayed_branch", start, body, SourceType.ANALYSIS);
+                functions.createFunction("delay_owner", delay, new AddressSet(delay, delay.add(3)),
+                    SourceType.ANALYSIS);
+            }
+            finally {
+                p.endTransaction(setup, true);
+            }
+            depths(p, workers);
+            injectedReference(p, workers, start, "R 00001008 00001008 1 -16 ");
+            List<String> expected = null;
+            for (Analyzer analyzer : List.of(new StackVariableAnalyzer(), new GooseStackAnalyzer())) {
+                int tx = p.startTransaction("compare both owners of the delayed flow");
+                try {
+                    run(p, analyzer, 1, 3, p.getMemory());
+                    List<String> actual = snapshot(p);
+                    if (expected == null) {
+                        expected = actual;
+                    }
+                    else {
+                        check(expected, actual);
+                        var stats = ((GooseStackAnalyzer) analyzer).statistics();
+                        require(stats.fallback().isEmpty(), "detached delay used compatibility analysis: " + stats);
+                    }
+                }
+                finally {
+                    p.endTransaction(tx, false);
+                }
+            }
+            System.out.println("PASS detached delay operand and both function owners");
+        }
+        finally {
+            builder.dispose();
         }
     }
 
@@ -988,7 +1043,7 @@ public final class CompareStack {
                 var stock = new CallDepthChangeInfo(job.function());
                 boolean first = true;
                 require(reply[i].depths().length == job.instructions().size(), "Missing depth trace");
-                for (int j = 0; j < job.instructions().size(); j++) {
+                for (int j = 0; j < job.tracedInstructions(); j++) {
                     Instruction ins = job.instructions().get(j);
                     int expected = stock.getDepth(ins.getMinAddress());
                     int actual = reply[i].depths()[j];
