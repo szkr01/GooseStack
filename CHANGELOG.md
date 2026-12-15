@@ -8,6 +8,7 @@
 - Materialize processor-generated userops when their register or memory inputs become concrete, including inside another injected snippet.
 - Match delayed stack operands whose instruction belongs to a different function without tracing that instruction separately.
 - Trace inline calls across address spaces using the caller's and callee's original memory views.
+- Preserve conditional P-code continuations after computed or nested compiler injections.
 
 ## [0.1.0-beta.3] - 2026-12-15
 

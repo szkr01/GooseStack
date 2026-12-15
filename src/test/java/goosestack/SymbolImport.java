@@ -12,7 +12,7 @@ import ghidra.util.task.TaskMonitor;
 
 /** Prepare a large real ELF from its published function symbols, without full Auto Analyze. */
 final class SymbolImport {
-    static void apply(Program program, File file, TaskMonitor monitor) throws Exception {
+    static AddressSetView apply(Program program, File file, TaskMonitor monitor) throws Exception {
         var text = program.getMemory().getBlock(".text");
         if (text == null || !text.isExecute()) {
             throw new IOException("Expected a loaded executable .text section");
@@ -67,6 +67,7 @@ final class SymbolImport {
             throw new IOException("Unable to disassemble the executable ranges");
         }
         int count = 0, overlaps = 0;
+        AddressSet selection = new AddressSet();
         var functions = program.getFunctionManager();
         var listing = program.getListing();
         for (var range : ranges) {
@@ -97,8 +98,10 @@ final class SymbolImport {
                 overlaps++;
                 continue;
             }
+            selection.add(start);
             count++;
         }
         System.out.printf("Symbol import: defined %d functions, overlapping entries omitted=%d%n", count, overlaps);
+        return selection;
     }
 }

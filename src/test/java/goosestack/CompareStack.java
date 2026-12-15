@@ -401,9 +401,34 @@ public final class CompareStack {
                     RAX = rdpmc(ECX);
                     ECX = 4;
                     RAX = rdpmc(ECX);
+                    RDI = 1;
+                    if (RDI == 0) goto <finish>;
+                    RSP = RSP + 2;
+                    <finish>
+                    RAX = 1;
                   ]]></body></pcode>
                 </callfixup>
                 """, MONITOR);
+            extension.addReplaceCompilerSpecExtension("""
+                <callfixup name="goose_test_suffix_adjust">
+                  <pcode><body>RSP = RSP + 8;</body></pcode>
+                </callfixup>
+                """, MONITOR);
+            for (int address : new int[]{0x1100, 0x1200}) {
+                extension.addReplaceCompilerSpecExtension("""
+                    <callfixup name="goose_test_suffix_%x">
+                      <pcode><body><![CDATA[
+                        RDI = 1;
+                        RAX = 0x%x;
+                        call [RAX];
+                        if (RDI == 0) goto <finish>;
+                        RSP = RSP + 2;
+                        <finish>
+                        RAX = 1;
+                      ]]></body></pcode>
+                    </callfixup>
+                    """.formatted(address, address), MONITOR);
+            }
             extension.addReplaceCompilerSpecExtension("""
                 <callotherfixup targetop="rdtsc">
                   <pcode><output name="stamp"/>
@@ -482,6 +507,28 @@ public final class CompareStack {
         injectedReference(p, workers, space.getAddress(0x3a00), "R 00003a00 00003a0a 0 " + offset + " ");
         System.out.println("PASS branched call fixup, compiler userop and runtime-target return injection");
         runtimeUseropComparison(p, workers);
+        computedConditionalSuffix(p, workers);
+    }
+
+    private static void computedConditionalSuffix(Program p, int workers) throws Exception {
+        var code = p.getAddressFactory().getDefaultAddressSpace();
+        var functions = p.getFunctionManager();
+        for (int address : new int[]{0x1100, 0x1200}) {
+            int setup = p.startTransaction("computed injection followed by conditional P-code");
+            try {
+                functions.getFunctionAt(code.getAddress(0x1700))
+                    .setCallFixup("goose_test_suffix_" + Integer.toHexString(address));
+                functions.getFunctionAt(code.getAddress(0x1100)).setCallFixup("goose_test_suffix_adjust");
+            }
+            finally {
+                p.endTransaction(setup, true);
+            }
+            depths(p, workers);
+            int expectedOffset = address == 0x1100 ? -14 : 2;
+            injectedReference(p, workers, code.getAddress(0x1600),
+                "R 00001600 00001609 0 " + expectedOffset + " ");
+        }
+        System.out.println("PASS conditional continuations after computed fixups and runtime return mechanisms");
     }
 
     private static void runtimeUseropComparison(Program p, int workers) throws Exception {
@@ -519,7 +566,7 @@ public final class CompareStack {
                 p.endTransaction(nested, true);
             }
             depths(p, workers);
-            injectedReference(p, workers, code.getAddress(0x1600), "R 00001600 00001609 0 -4 ");
+            injectedReference(p, workers, code.getAddress(0x1600), "R 00001600 00001609 0 -2 ");
         }
         finally {
             registration.invoke(library, originals);
@@ -993,8 +1040,18 @@ public final class CompareStack {
     }
 
     private static List<String> snapshot(Program p) {
+        return snapshot(p, null);
+    }
+
+    private static List<String> snapshot(Program p, AddressSetView selectedSymbols) {
         List<String> state = new ArrayList<>();
         for (Function f : p.getFunctionManager().getFunctions(true)) {
+            // Ignore untouched loader-created shells, but still compare any
+            // real instruction body that a selected analysis could modify.
+            if (selectedSymbols != null && !selectedSymbols.contains(f.getEntryPoint()) &&
+                !p.getListing().getInstructions(f.getBody(), true).hasNext()) {
+                continue;
+            }
             StackFrame frame = f.getStackFrame();
             String id = f.getEntryPoint().toString();
             state.add("F " + id + " " + f.getSignatureSource() + " " + f.hasCustomVariableStorage() +
@@ -1053,8 +1110,14 @@ public final class CompareStack {
     }
 
     private static void depths(Program p, int workers) throws Exception {
+        depths(p, workers, null);
+    }
+
+    private static void depths(Program p, int workers, AddressSetView selectedSymbols) throws Exception {
         Snapshot snapshot = new Snapshot(p, true, false, true);
-        var functions = p.getFunctionManager().getFunctions(true);
+        var manager = p.getFunctionManager();
+        Iterator<Function> functions = selectedSymbols == null ? manager.getFunctions(true)
+            : manager.getFunctionsOverlapping(selectedSymbols);
         int compared = 0, differences = 0;
         Map<String, Integer> skipped = new TreeMap<>();
         int noInstruction = 0;
@@ -1149,6 +1212,7 @@ public final class CompareStack {
     private static void benchmark(Program p, int rounds, int workers, int flags, boolean trace,
             Set<String> inline, boolean quickImport, File symbolRanges, boolean allowEmpty) throws Exception {
         int setup = p.startTransaction("prepare");
+        AddressSetView selectedSymbols = null;
         try {
             var manager = AutoAnalysisManager.getAnalysisManager(p);
             manager.initializeOptions();
@@ -1169,7 +1233,7 @@ public final class CompareStack {
                 GhidraProject.analyze(p);
             }
             else {
-                SymbolImport.apply(p, symbolRanges, MONITOR);
+                selectedSymbols = SymbolImport.apply(p, symbolRanges, MONITOR);
             }
             Set<String> found = new HashSet<>();
             if (!inline.isEmpty()) {
@@ -1186,11 +1250,12 @@ public final class CompareStack {
             p.endTransaction(setup, true);
         }
         if (trace) {
-            depths(p, workers);
+            depths(p, workers, selectedSymbols);
         }
+        AddressSetView selection = selectedSymbols == null ? p.getMemory() : selectedSymbols;
         int tx = p.startTransaction("compare");
         try {
-            var initial = snapshot(p);
+            var initial = snapshot(p, selectedSymbols);
             long functions = count(initial, "F ");
             require(functions > 0, "No functions found");
             System.out.printf("Input %s %s functions=%d workers=%d existingRefs=%d%n", p.getName(),
@@ -1203,11 +1268,11 @@ public final class CompareStack {
                     int index = (round + j) % 2;
                     Analyzer analyzer = analyzers[index];
                     int threads = !inline.isEmpty() && analyzer instanceof StackVariableAnalyzer ? 1 : workers;
-                    long elapsed = run(p, analyzer, threads, flags, p.getMemory());
+                    long elapsed = run(p, analyzer, threads, flags, selection);
                     if (round != 0) {
                         times[index][round - 1] = elapsed;
                     }
-                    var actual = snapshot(p);
+                    var actual = snapshot(p, selectedSymbols);
                     System.out.printf(Locale.ROOT, "trial=%d %s %.3f ms refs=%d vars=%d %s%n",
                         round, analyzer.getName(), elapsed / 1e6, count(actual, "R "), count(actual, "V "),
                         analyzer instanceof GooseStackAnalyzer g ? g.statistics() : "");
@@ -1219,7 +1284,7 @@ public final class CompareStack {
                     check(expected, actual);
                     p.endTransaction(tx, false);
                     tx = p.startTransaction("compare");
-                    check(initial, snapshot(p));
+                    check(initial, snapshot(p, selectedSymbols));
                 }
             }
             if (rounds == 0) {

@@ -19,6 +19,10 @@ as a native depth match.
   with `bash tools/elf-symbol-ranges.sh ELF` and pass `-PsymbolRanges=...` alongside
   `-Pbinary`. This is a symbol-guided comparison, not a full Auto Analyze run.
   Add `-Prounds=0` for one verification pair without running a benchmark.
+  For a memory-constrained run, partition the function rows into smaller files,
+  retain the same `.text` header on each, and compare the shards separately.
+  Both analyzers operate on the selected function starts; snapshots also retain
+  any other function with a decoded instruction.
 
 Use `-PallowEmpty` only when the stock analyzer is expected to produce no new stack references.
 
