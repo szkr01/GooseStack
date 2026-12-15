@@ -393,7 +393,14 @@ public final class CompareStack {
                 <callotherfixup targetop="rdtsc">
                   <pcode><output name="stamp"/>
                     <body><![CDATA[
-                      RSP = RSP + 8;
+                      R10 = 0xfffffffffffffff9;
+                      R11 = R10 / 3;
+                      local remainder:8 = R10 % 3;
+                      RSP = RSP + R11 + remainder + 11;
+                      R10 = 0x8000000000000000;
+                      R11 = R10 s/ 0xffffffffffffffff;
+                      local overflow:8 = R10 s% 0xffffffffffffffff;
+                      RSP = RSP + (R11 - R10) + overflow;
                       stamp = 5;
                     ]]></body>
                   </pcode>

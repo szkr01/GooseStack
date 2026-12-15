@@ -285,7 +285,6 @@ fn calculate(op: i32, a: Value, b: Value, left: Input, right: Input, out: i32, s
     }
     let suspect = a.kind == SUSPECT || b.kind == SUSPECT;
     let sx = signed(x, size);
-    let sy = signed(y, size);
     let sign: u64 = 1 as u64 << (8 * min(8, max(1, size)) - 1);
     let shift = y & 63;
     match op {
@@ -313,12 +312,24 @@ fn calculate(op: i32, a: Value, b: Value, left: Input, right: Input, out: i32, s
         31 => number((sx as! u64 >> shift) & m),
         32 => number((x * y) & m),
         33..37 => {
-            if y == 0 || (sx == (-9223372036854775807 - 1) && sy == -1) { return unknown; }
-            let z = match op {
-                33 => x / y, 34 => (sx / sy) as! u64,
-                35 => x % y, _ => (sx % sy) as! u64
-            };
-            number(z & m)
+            // Stock evaluates even INT_DIV/REM using Java's signed long.
+            // Only the input reads differ: signed opcodes request sign extension.
+            let signed_inputs = op == 34 || op == 36;
+            let dividend = if signed_inputs { comparison_signed(left, a) }
+                else if left.id < 0 { left.immediate as! i64 } else { x as! i64 };
+            let divisor = if signed_inputs { comparison_signed(right, b) }
+                else if right.id < 0 { right.immediate as! i64 } else { y as! i64 };
+            if divisor == 0 { return unknown; }
+            let quotient = op < 35;
+            let smallest: i64 = -9223372036854775807 - 1;
+            if dividend == smallest && divisor == -1 {
+                // Java wraps here; do not emit an overflowing C division.
+                return number(if quotient { (smallest as! u64) & m } else { 0 });
+            }
+            let truncated = dividend / divisor;
+            // Goose's % is Euclidean; Java leaves a negative remainder negative.
+            let result = if quotient { truncated } else { dividend - truncated * divisor };
+            number((result as! u64) & m)
         },
         38 => number(x ^ y),
         39 => number(x & y),
