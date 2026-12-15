@@ -1,0 +1,5 @@
+def ghidraInstallDir = System.getenv('GHIDRA_INSTALL_DIR') ?: findProperty('GHIDRA_INSTALL_DIR')
+if (!ghidraInstallDir) {
+    throw new GradleException('GHIDRA_INSTALL_DIR is not defined')
+}
+apply from: new File(ghidraInstallDir.toString(), 'support/buildExtension.gradle').canonicalPath
