@@ -9,15 +9,17 @@ as a native depth match.
 
 ## Reproduce
 
-- Run gradle check -Pdepths to exercise the packaged extension on the supplied
+- Run `gradle check -Pdepths` to exercise the packaged extension on the supplied
   fixtures with references only, locals, parameters, and both.
-- Run tools/smoke.ps1 on Windows or bash tools/smoke.sh on Linux to exercise the
-  installed extension with analyzeHeadless in isolated settings.
-- Run gradle compareStack -Pworkload -Pdepths -Prounds=7 -Pworkers=6 for the
-  synthetic scaling fixture. Substitute -Pbinary=... for your own file.
+- Run `tools/smoke.ps1` on Windows or `bash tools/smoke.sh` on Linux to exercise the
+  installed extension with `analyzeHeadless` in isolated settings.
+- Run `gradle compareStack -Pworkload -Pdepths -Prounds=7 -Pworkers=6` for the
+  synthetic scaling fixture. Substitute `-Pbinary=...` for your own file.
 - For a symbolized ELF that is too large for full Auto Analyze, produce a TSV
-  with bash tools/elf-symbol-ranges.sh ELF and pass -PsymbolRanges=... alongside
-  -Pbinary. This is a symbol-guided comparison, not a full Auto Analyze run.
+  with `bash tools/elf-symbol-ranges.sh ELF` and pass `-PsymbolRanges=...` alongside
+  `-Pbinary`. This is a symbol-guided comparison, not a full Auto Analyze run.
+
+Use `-PallowEmpty` only when the stock analyzer is expected to produce no new stack references.
 
 The unit suite covers x86, x86-64, ARM, AArch64, MIPS, PowerPC and AVR8, including
 nested inline calls, direct and indirect compiler fixups, literal and runtime

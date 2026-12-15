@@ -82,7 +82,7 @@ tasks.register('compareStack', JavaExec) {
     args ghidraInstallDir, binary, project.findProperty('rounds') ?: 1,
         project.findProperty('workers') ?: 2, project.findProperty('flags') ?: 1,
         project.hasProperty('depths'), project.findProperty('inline') ?: '', project.hasProperty('quickImport'),
-        project.findProperty('symbolRanges') ?: ''
+        project.findProperty('symbolRanges') ?: '', project.hasProperty('allowEmpty')
 }
 
 check {

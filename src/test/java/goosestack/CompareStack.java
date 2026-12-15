@@ -181,7 +181,8 @@ public final class CompareStack {
                     Integer.parseInt(args[4]), Boolean.parseBoolean(args[5]),
                     args.length > 6 && !args[6].isBlank() ? Set.of(args[6].split(",")) : Set.of(),
                     args.length > 7 && Boolean.parseBoolean(args[7]),
-                    args.length > 8 && !args[8].isBlank() ? new File(args[8]) : null);
+                    args.length > 8 && !args[8].isBlank() ? new File(args[8]) : null,
+                    args.length > 9 && Boolean.parseBoolean(args[9]));
             }
             finally {
                 GhidraScriptUtil.releaseBundleHostReference();
@@ -829,13 +830,13 @@ public final class CompareStack {
     }
 
     private static void benchmark(File binary, int rounds, int workers, int flags, boolean trace,
-            Set<String> inline, boolean quickImport, File symbolRanges) throws Exception {
+            Set<String> inline, boolean quickImport, File symbolRanges, boolean allowEmpty) throws Exception {
         require(binary.isFile() && rounds > 0, "Expected binary and positive trial count");
         Object consumer = new Object();
         try (var loaded = ProgramLoader.builder().source(binary).load()) {
             Program p = loaded.getPrimaryDomainObject(consumer);
             try {
-                benchmark(p, rounds, workers, flags, trace, inline, quickImport, symbolRanges);
+                benchmark(p, rounds, workers, flags, trace, inline, quickImport, symbolRanges, allowEmpty);
             }
             finally {
                 p.release(consumer);
@@ -844,7 +845,7 @@ public final class CompareStack {
     }
 
     private static void benchmark(Program p, int rounds, int workers, int flags, boolean trace,
-            Set<String> inline, boolean quickImport, File symbolRanges) throws Exception {
+            Set<String> inline, boolean quickImport, File symbolRanges, boolean allowEmpty) throws Exception {
         int setup = p.startTransaction("prepare");
         try {
             var manager = AutoAnalysisManager.getAnalysisManager(p);
@@ -910,7 +911,8 @@ public final class CompareStack {
                         analyzer instanceof GooseStackAnalyzer g ? g.statistics() : "");
                     if (expected == null) {
                         expected = actual;
-                        require(count(expected, "R ") > count(initial, "R "), "No new stack references");
+                        require(allowEmpty || count(expected, "R ") > count(initial, "R "),
+                            "No new stack references (use -PallowEmpty only for an intentionally empty oracle)");
                     }
                     check(expected, actual);
                     p.endTransaction(tx, false);

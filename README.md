@@ -70,4 +70,4 @@ On Linux, run the equivalent check with the native package and `wc`:
 bash tools/smoke.sh
 ```
 
-See [validation results](docs/validation.md), [CHANGELOG.md](CHANGELOG.md) and [third-party notices](THIRD_PARTY.md).
+See the [validation results](https://github.com/szkr01/GooseStack/blob/main/docs/validation.md), [CHANGELOG.md](CHANGELOG.md) and [third-party notices](THIRD_PARTY.md).
