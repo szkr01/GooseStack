@@ -18,6 +18,13 @@ tasks.register('compileGoose', Exec) {
     outputs.file(generated)
     doFirst { generated.get().asFile.parentFile.mkdirs() }
     commandLine compiler, '-O2', '--standalone', '-o', generated.get().asFile, 'src/main/goose/main.goose'
+    doLast {
+        // Goose emits absolute stdlib paths as C string literals in diagnostics.
+        // Keep source names for errors without shipping the builder's home directory.
+        def source = generated.get().asFile
+        def path = /(?m)^(static const char gs_file\d+\[\] = ")[^"\r\n]*\/(stdlib\/[^"\r\n]+\.goose";)/
+        source.setText(source.getText('UTF-8').replaceAll(path, '$1$2'), 'UTF-8')
+    }
 }
 
 tasks.register('buildGoose', Exec) {

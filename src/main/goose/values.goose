@@ -51,7 +51,9 @@ fn load(mem: Memory&, base: i64, size: i32, epoch: i32) -> Value {
         } else {
             if result.kind != UNKNOWN && result.kind != NUMBER { return Value { .. }; }
             let pos = if mem.big { size - i - 1 } else { i };
-            if pos < 8 { result.bits |= cell.value.bits << (8 * pos); }
+            // VarnodeContext assembles even vector constants in a Java long.
+            // Its shift count wraps every 64 bits, OR-ing overlapping lanes.
+            result.bits |= cell.value.bits << (8 * (pos & 7));
             result.kind = NUMBER;
         }
     }
@@ -66,7 +68,8 @@ fn store(mem: Memory&, base: i64, size: i32, epoch: i32, value: Value) {
         var v = value;
         if v.kind == NUMBER {
             let pos = if mem.big { size - i - 1 } else { i };
-            v.bits = if pos < 8 { (v.bits >> (8 * pos)) & 255 } else { 0 };
+            // splitToBytes uses the same long shift when writing wide values.
+            v.bits = (v.bits >> (8 * (pos & 7))) & 255;
         }
         cell = Cell { v, base, size, epoch, mem.epoch };
     }

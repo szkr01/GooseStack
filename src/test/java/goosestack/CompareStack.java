@@ -80,7 +80,11 @@ public final class CompareStack {
                 // Suspect constants are not readable through narrower subregisters.
                 "4883ec2831db4883c3014889de83e6018b4cb4104883c428c3",
                 // The same aliasing is required for an unaligned access across a page.
-                "48c7c1fc4f000048892425fc4f0000488b018950f8c3"
+                "48c7c1fc4f000048892425fc4f0000488b018950f8c3",
+                // VarnodeContext folds both halves of a 16-byte register into a Java long.
+                // Reload both lanes, add them, and use the sum as a stack displacement.
+                "b80100000066480f6ec0b80200000066480f6ec8660f6cc10f114424d0" +
+                    "488b4c24d0488b5424d84801d14889e24801ca8b42e8c3"
             });
             fixtures(ProgramBuilder._X86, "windows", workers, new String[] {
                 "5589e583ec108b45088945fc8b45fcc9c3",

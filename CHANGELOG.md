@@ -13,12 +13,13 @@
 
 ### Changed
 
-- Limit each distribution to the analyzer, native engine, source archive, switch script and documentation.
+- Limit each distribution to the extension payload and omit local compiler paths from native diagnostics.
 - Report unsupported functions and use stock analysis for dependencies involving inline functions.
 
 ### Fixed
 
 - Preserve undefined variable types and reject stack slots crossing offset zero before merging.
 - Track concrete memory aliases, indirect imports, register widths and repeated-instruction limits.
+- Match Ghidra's constant folding when a wide register is saved to the stack and reloaded in parts.
 - Finish each function before honoring cancellation, and reject malformed native replies before write-back.
 - Keep Stack enabled when the native engine is unavailable and support Windows PowerShell 5.1 setup.
