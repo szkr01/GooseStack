@@ -19,7 +19,7 @@ import ghidra.util.task.TaskMonitor;
 final class Snapshot {
     static final int NO_REFERENCE = Integer.MIN_VALUE;
     static final int BLOCKED = Integer.MAX_VALUE;
-    static final int MAX_INSTRUCTIONS = 65536;
+    static final int MAX_INSTRUCTIONS = 1 << 18;
 
     static final class Unsupported extends RuntimeException {
         Unsupported(String reason) {
@@ -506,17 +506,7 @@ final class Snapshot {
         out.put(fall == null ? -1 : indices.getOrDefault(fall, -1));
         out.put((flow.isTerminal() ? 1 : 0) | (flow.isCall() ? 2 : 0));
         if (hasDelay) {
-            int delayed = -1;
-            if (ins.getPrototype().hasDelaySlots()) {
-                var slot = ins.getNext();
-                if (ins.getDelaySlotDepth() != 1 || slot == null || !slot.isInDelaySlot() ||
-                        !slot.getMinAddress().equals(ins.getMaxAddress().next()) ||
-                        !indices.containsKey(slot.getMinAddress()) || !slot.getFlowType().isFallthrough()) {
-                    throw new Unsupported("nonstandard delay slot");
-                }
-                delayed = indices.get(slot.getMinAddress());
-            }
-            out.put(delayed);
+            delaySlots(out, ins, indices, flow);
         }
         String mnemonic = x86 ? ins.getMnemonicString() : "";
         boolean lea = mnemonic.equals("LEA");
@@ -655,6 +645,41 @@ final class Snapshot {
             }
         }
         inGuardedInstruction = false;
+    }
+
+    private void delaySlots(Packet out, Instruction ins, Map<Address, Integer> indices, FlowType flow) {
+        int first = out.size();
+        out.put(-1);
+        out.put(0);
+        if (!ins.getPrototype().hasDelaySlots()) {
+            return;
+        }
+        int depth = ins.getDelaySlotDepth();
+        Address expected = ins.getMaxAddress().next();
+        Instruction slot = ins.getNext();
+        for (int j = 0; j < depth; j++) {
+            if (slot == null || !slot.getMinAddress().equals(expected)) {
+                throw new Unsupported("undecoded delay slot");
+            }
+            Integer index = indices.get(slot.getMinAddress());
+            if (index != null) {
+                if (j == 0) {
+                    out.set(first, index);
+                }
+                out.put(index);
+            }
+            else if (j == 0 && !flow.isTerminal()) {
+                // Stack tests the first slot's operands even if the location
+                // is not in its restricted function body.
+                throw new Unsupported("nonterminal delay operand outside the function");
+            }
+            expected = slot.getMaxAddress().next();
+            slot = slot.getNext();
+        }
+        if (depth == 0) {
+            throw new Unsupported("undecoded delay slot");
+        }
+        out.set(first + 1, out.size() - first - 2);
     }
 
     private void call(Packet out, PcodeOp op, Instruction ins, Address fall) {

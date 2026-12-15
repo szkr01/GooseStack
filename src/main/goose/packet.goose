@@ -10,7 +10,7 @@ struct Op {
 struct Instruction {
     first: i64, end: i64, next: i32, flags: i32, lea: i32,
     operands: i64, count: i32, access: i32, prototype: i32, byte_hash: i32,
-    delayed: i32 = -1, region: i32 = 0
+    delayed: i32 = -1, region: i32 = 0, delay_count: i32 = 0, delay_list: i64 = 0
 }
 
 fn word(r: Reader&) -> i32 {
@@ -49,7 +49,12 @@ fn instructions(r: Reader&, n: i32, flags: i32, code: Instruction[>..]&, ops: Op
         }
         ins.next = r.word();
         ins.flags = r.word();
-        if (flags & 64) != 0 { ins.delayed = r.word(); }
+        if (flags & 64) != 0 {
+            ins.delayed = r.word();
+            ins.delay_count = r.word();
+            ins.delay_list = r.at;
+            r.at += ins.delay_count;
+        }
         ins.lea = r.word();
         ins.count = r.word();
         ins.operands = r.at;

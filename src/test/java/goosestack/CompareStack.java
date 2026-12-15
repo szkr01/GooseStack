@@ -135,7 +135,9 @@ public final class CompareStack {
                 // A call runs its delay slot before applying the callee's effects.
                 "27bdffe0afbf001c0c000400afa400108fa200108fbf001c03e0000827bd0020",
                 // A branch-likely skips its delay slot on the fallthrough path.
-                "27bdffe050800003afa50010afa6000c8fa7000c8fa2001003e0000827bd0020"
+                "27bdffe050800003afa50010afa6000c8fa7000c8fa2001003e0000827bd0020",
+                // The return's decoded delay slot lies outside the function body.
+                "27bdffe0afa400108fa2001003e0000827bd0020"
             });
             fixtures(ProgramBuilder._PPC_32, null, workers, new String[] {
                 "9421ffe09061000880610008382100204e800020"
@@ -195,6 +197,9 @@ public final class CompareStack {
                 var disassemble = new DisassembleCommand(body, body, true);
                 disassemble.enableCodeAnalysis(false);
                 require(disassemble.applyTo(p), "disassembly failed at " + start);
+                if (language.equals(ProgramBuilder._MIPS) && i == 5) {
+                    body.delete(start.add(data.length - 4), start.add(data.length - 1));
+                }
                 Function f = p.getFunctionManager().createFunction("sample" + i, start, body,
                     SourceType.ANALYSIS);
                 if (language.equals(ProgramBuilder._X64) && i == 8) {
@@ -684,13 +689,29 @@ public final class CompareStack {
         if (expected.equals(actual)) {
             return;
         }
-        var missing = new TreeSet<>(expected);
-        missing.removeAll(actual);
-        var extra = new TreeSet<>(actual);
-        extra.removeAll(expected);
-        missing.stream().limit(25).forEach(x -> System.out.println("STOCK " + x));
-        extra.stream().limit(25).forEach(x -> System.out.println("GOOSE " + x));
-        throw new AssertionError("Different results, missing=" + missing.size() + " extra=" + extra.size());
+        // Both snapshots are sorted. Merge them once even on million-row inputs.
+        int stockAt = 0, gooseAt = 0, missing = 0, extra = 0;
+        while (stockAt < expected.size() || gooseAt < actual.size()) {
+            int order = stockAt == expected.size() ? 1 :
+                gooseAt == actual.size() ? -1 : expected.get(stockAt).compareTo(actual.get(gooseAt));
+            if (order == 0) {
+                stockAt++;
+                gooseAt++;
+            }
+            else if (order < 0) {
+                String row = expected.get(stockAt++);
+                if (missing++ < 25) {
+                    System.out.println("STOCK " + row);
+                }
+            }
+            else {
+                String row = actual.get(gooseAt++);
+                if (extra++ < 25) {
+                    System.out.println("GOOSE " + row);
+                }
+            }
+        }
+        throw new AssertionError("Different results, missing=" + missing + " extra=" + extra);
     }
 
     private static void depths(Program p, int workers) throws Exception {

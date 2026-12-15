@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Track all decoded delay slots, including terminal delays outside the function body, and raise the instruction ceiling to 262,144.
+- Report differences from large comparison runs without quadratic list scans.
+
 ## [0.1.0-beta.1] - 2026-12-15
 
 ### Added

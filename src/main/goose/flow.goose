@@ -165,7 +165,8 @@ fn walk(words: const i32[:], code: Instruction[:], ops: Op[:], entry: i32, sp: i
         var pc = flow.pc;
         let scope = flow.scope;
         if code[pc].region != scope.region { continue; }
-        let edge = (scope.invocation as i64 << 34) + (pc as i64 << 17) + flow.source + 1;
+        // Each instruction index occupies 19 bits, including the -1 source.
+        let edge = (scope.invocation as i64 << 38) + (pc as i64 << 19) + flow.source + 1;
         if !edges.insert(edge, true) { continue; }
         var extra = flow.extra;
         let isInline = scope.invocation != 0;
@@ -281,10 +282,10 @@ fn walk(words: const i32[:], code: Instruction[:], ops: Op[:], entry: i32, sp: i
             }
             if isInline {
                 inlineVisits.insert(traceKey + pc, true);
-                if ins.delayed >= 0 { inlineVisits.insert(traceKey + ins.delayed, true); }
+                for i in ins.delay_count { inlineVisits.insert(traceKey + words[ins.delay_list + i], true); }
             } else {
                 visited[pc] = true;
-                if ins.delayed >= 0 { visited[ins.delayed] = true; }
+                for i in ins.delay_count { visited[words[ins.delay_list + i]] = true; }
             }
             first = false;
             pc = next;
