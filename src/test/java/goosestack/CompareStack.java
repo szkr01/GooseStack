@@ -163,6 +163,7 @@ public final class CompareStack {
                 // The return's decoded delay slot lies outside the function body.
                 "27bdffe0afa400108fa2001003e0000827bd0020"
             });
+            symbolicAddressComparison(workers);
             detachedDelayComparison(workers);
             fixtures(ProgramBuilder._PPC_32, null, workers, new String[] {
                 "9421ffe09061000880610008382100204e800020"
@@ -641,6 +642,44 @@ public final class CompareStack {
                     p.endTransaction(tx, false);
                 }
             }
+        }
+    }
+
+    private static void symbolicAddressComparison(int workers) throws Exception {
+        var builder = new ProgramBuilder("StackSymbolicAddresses", ProgramBuilder._X64, "gcc", null);
+        try {
+            Program p = builder.getProgram();
+            var space = p.getAddressFactory().getDefaultAddressSpace();
+            builder.createMemory("text", "1000", 0x200);
+            String[] bytes = {
+                // An 8 GiB displacement has the same low 32 bits as a saved stack pointer.
+                "4883ec40488d4424104889442408b9ffffffff488b54cc108b42fc4883c440c3",
+                // A suspect zero is not the base of AND with a normal register constant.
+                "b801000000488d40ff48baffffffffffffff1f4821c248ffc24883e2fc8974d4c0894424f8c3"
+            };
+            int setup = p.startTransaction("symbolic address setup");
+            try {
+                for (int i = 0; i < bytes.length; i++) {
+                    byte[] code = HexFormat.of().parseHex(bytes[i]);
+                    Address start = space.getAddress(0x1000 + i * 0x100);
+                    p.getMemory().setBytes(start, code);
+                    var body = new AddressSet(start, start.add(code.length - 1));
+                    var disassemble = new DisassembleCommand(body, body, true);
+                    disassemble.enableCodeAnalysis(false);
+                    require(disassemble.applyTo(p), "symbolic address disassembly failed");
+                    p.getFunctionManager().createFunction("symbolic" + i, start, body, SourceType.ANALYSIS);
+                }
+            }
+            finally {
+                p.endTransaction(setup, true);
+            }
+            depths(p, workers);
+            injectedReference(p, workers, space.getAddress(0x1000), "R 00001000 00001009 0 -56 ");
+            injectedReference(p, workers, space.getAddress(0x1100), "R 00001100 00001121 0 -8 ");
+            System.out.println("PASS full-width symbolic memory and suspect-mask arithmetic");
+        }
+        finally {
+            builder.dispose();
         }
     }
 

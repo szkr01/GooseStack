@@ -10,6 +10,11 @@
 - Trace inline calls across address spaces using the caller's and callee's original memory views.
 - Preserve conditional P-code continuations after computed or nested compiler injections.
 
+### Fixed
+
+- Keep full-width symbolic memory displacements from aliasing 32-bit stack offsets.
+- Match Stock when bitwise masks encounter suspect register constants.
+
 ## [0.1.0-beta.3] - 2026-12-15
 
 ### Added

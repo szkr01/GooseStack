@@ -222,15 +222,16 @@ fn access(mem: Memory&, frame: Frame&, words: const i32[:], code: Instruction[:]
         return;
     }
     if addr.kind == STACK { reference(frame, mem, words, code, pc, addr.bits); }
+    let span = symbolic_span(mem, addr, size);
     if op.code == 2 {
-        var v = load(mem, memory_key(addr), size, 0);
+        var v = load_span(mem, span, size, 0);
         if numeric(v) && (v.bits == 0 || v.bits == 0xffffffffffffffff) {
             v = Value { .. };
         }
         write(mem, op.b.id, v);
     } else {
         let v = read(mem, op.b);
-        store(mem, memory_key(addr), size, 0, v);
+        store_span(mem, span, size, 0, v);
     }
 }
 
@@ -464,6 +465,7 @@ fn analyze(words: const i32[:], result: i32[>..]&) {
     var addressing = dictionary<i32, RamSpace> {};
     var ram_initial = dictionary<i64, Value> {};
     var ram_bytes = dictionary<i64, u8> {};
+    var symbolic_pages = dictionary<SymbolicPage, i64> {};
     let context = r.word();
     let context_at = r.at;
     r.at += context as i64 * 3;
@@ -511,7 +513,7 @@ fn analyze(words: const i32[:], result: i32[>..]&) {
     }
     if r.at != words.len { abort("bad instruction packet"); }
     var mem = Memory { (flags & 8) != 0, 0, false, 0x30000000, cells, trail, temporary, callees, pages,
-        page_addresses, addressing, mapped_registers, ram_initial, ram_bytes, .. };
+        page_addresses, addressing, mapped_registers, ram_initial, ram_bytes, symbolic_pages, .. };
     write(mem, sp, Value { 0, STACK });
     r.at = context_at;
     for i in context {

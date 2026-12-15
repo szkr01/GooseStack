@@ -22,6 +22,8 @@ fn byte_key(span: Span, index: i64) -> i64 {
 struct RamPage { offset: u64 = 0, space: i32 = 0 }
 fn hash(key: RamPage) -> u64 { return hash(key.offset) ^ hash(key.space); }
 struct RamSpace { unit: u64, mask: u64, kind: i32, low: u64, high: u64 }
+struct SymbolicPage { offset: u64, kind: i32 }
+fn hash(key: SymbolicPage) -> u64 { return hash(key.offset) ^ hash(key.kind); }
 struct MappedRegister { offset: u64, space: i32, size: i32 }
 fn hash(key: MappedRegister) -> u64 { return hash(key.offset) ^ hash(key.space) ^ hash(key.size); }
 struct CallAddress { offset: u64, view: i32 }
@@ -33,6 +35,7 @@ struct Memory {
     pages: dictionary<RamPage, i64>&, page_addresses: const RamPage[:],
     addressing: dictionary<i32, RamSpace>&, mapped_registers: dictionary<MappedRegister, i32>&,
     ram_initial: dictionary<i64, Value>&, ram_bytes: dictionary<i64, u8>&,
+    symbolic_pages: dictionary<SymbolicPage, i64>&,
     missing_ram: bool = false, track_temporary: bool = false, view: i32 = 0
 }
 
@@ -228,8 +231,26 @@ fn write(mem: Memory&, id: i32, value: Value) {
 }
 
 fn symbolic(v: Value) -> bool { v.kind == STACK || v.kind >= SYMBOL }
-fn memory_key(pointer: Value) -> i64 {
-    (pointer.kind as i64 << 32) + (pointer.bits as! i32)
+fn symbolic_page(mem: Memory&, offset: u64, kind: i32) -> i64 {
+    // Normal stack offsets use a disjoint, direct-addressed range.
+    let signed_offset = offset as! i64;
+    if kind == STACK && signed_offset >= -2147483648 && signed_offset <= 2147483647 {
+        return -0x1000000000000 + signed_offset;
+    }
+    // Keep the full offset and symbol identity: a 4 GiB displacement
+    // must not load a pointer previously stored at its low 32-bit alias.
+    return mem.symbolic_pages.get_or_insert(SymbolicPage { offset, kind },
+        -0x10000000 - mem.symbolic_pages.count * 4096);
+}
+
+fn symbolic_span(mem: Memory&, pointer: Value, size: i32) -> Span {
+    let offset = (pointer.bits & 4095) as i64;
+    let page = pointer.bits - offset as u64;
+    let base = symbolic_page(mem, page, pointer.kind) + offset;
+    let available = 4096 - offset;
+    if size <= available { return Span { base, .. }; }
+    let next = symbolic_page(mem, page + 4096, pointer.kind);
+    return Span { base, available, next };
 }
 
 fn boolean(b: bool) -> Value { number(if b { 1 } else { 0 }) }
@@ -308,7 +329,11 @@ fn calculate(op: i32, a: Value, b: Value, left: Input, right: Input, out: i32, s
         22 => boolean(((x ^ (x + y)) & (y ^ (x + y)) & sign) != 0),
         23 => boolean(((x ^ y) & (x ^ (x - y)) & sign) != 0),
         26 => number((x ^ y) & m),
-        27 => number(x & y & m),
+        27 => {
+            // Stock treats suspect constants as swappable inputs, but only a
+            // true constant (or symbol) can be the selected base after swapping.
+            if a == b { a } else if b.kind == SUSPECT { unknown } else { number(x & y & m) }
+        },
         28 => {
             // VarnodeContext swaps numeric arguments, retaining the right
             // operand's space, except that OR with suspect zero taints it.
