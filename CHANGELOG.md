@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.1.0-beta.1] - 2026-12-15
+
 ### Added
 
 - Initial repository and Ghidra extension build configuration.
