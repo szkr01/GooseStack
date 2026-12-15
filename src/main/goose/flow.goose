@@ -418,8 +418,9 @@ fn walk(words: const i32[:], code: Instruction[:], ops: Op[:], entry: i32, sp: i
                 } else if op.dest != 0 {
                     let a = read(mem, op.a);
                     let b = read(mem, op.b);
-                    let same = op.a.id > 0 && op.a.id == op.b.id;
-                    let v = calculate(op.code, a, b, op.a, op.b, width(op.dest), width(sp), same);
+                    let same_register = op.code == 26 && op.a.id > 0 && op.a.id < 0x20000000 &&
+                        (op.a.id < 0x10000000 || mem.mapped_registers.count == 0) && op.a.id == op.b.id;
+                    let v = calculate(op.code, a, b, op.a, op.b, width(op.dest), width(sp), same_register);
                     write(mem, op.dest, v);
                 }
             }

@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Do not collapse unresolved memory or temporary operands to zero merely because they share storage.
+
 ## [0.1.0-beta.4] - 2026-12-15
 
 ### Added

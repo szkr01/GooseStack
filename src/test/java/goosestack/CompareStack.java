@@ -608,6 +608,26 @@ public final class CompareStack {
             Varnode shift = new Varnode(constant.getAddress(selector + 4), 8);
             Varnode output = context.output.getFirst();
             Varnode stamp = new Varnode(constant.getAddress(7), output.getSize());
+            if (selector == 64) {
+                var unique = p.getAddressFactory().getUniqueSpace();
+                var dataSpace = p.getLanguage().getDefaultDataSpace();
+                Varnode memory = new Varnode(constant.getAddress(dataSpace.getSpaceID()), 4);
+                Varnode address = new Varnode(p.getRegister("R8").getAddress(), 8);
+                Varnode unknown = new Varnode(unique.getAddress(0x190000), 8);
+                Varnode xor = new Varnode(unique.getAddress(0x190008), 8);
+                Varnode sub = new Varnode(unique.getAddress(0x190010), 8);
+                Varnode di = new Varnode(p.getRegister("RDI").getAddress(), 8);
+                Varnode si = new Varnode(p.getRegister("RSI").getAddress(), 8);
+                Address at = context.baseAddr;
+                return new PcodeOp[]{
+                    new PcodeOp(new SequenceNumber(at, 0), PcodeOp.LOAD, new Varnode[]{memory, address}, unknown),
+                    new PcodeOp(new SequenceNumber(at, 1), PcodeOp.INT_XOR, new Varnode[]{unknown, unknown}, xor),
+                    new PcodeOp(new SequenceNumber(at, 2), PcodeOp.INT_SUB, new Varnode[]{unknown, unknown}, sub),
+                    new PcodeOp(new SequenceNumber(at, 3), PcodeOp.INT_ADD, new Varnode[]{sp, xor}, di),
+                    new PcodeOp(new SequenceNumber(at, 4), PcodeOp.INT_ADD, new Varnode[]{sp, sub}, si),
+                    new PcodeOp(new SequenceNumber(at, 5), PcodeOp.COPY, new Varnode[]{stamp}, output)
+                };
+            }
             return new PcodeOp[]{
                 new PcodeOp(new SequenceNumber(context.baseAddr, 0), PcodeOp.INT_ADD, new Varnode[]{sp, shift}, sp),
                 new PcodeOp(new SequenceNumber(context.baseAddr, 1), PcodeOp.COPY, new Varnode[]{stamp}, output)
@@ -650,14 +670,16 @@ public final class CompareStack {
         try {
             Program p = builder.getProgram();
             var space = p.getAddressFactory().getDefaultAddressSpace();
-            builder.createMemory("text", "1000", 0x300);
+            builder.createMemory("text", "1000", 0x400);
             String[] bytes = {
                 // An 8 GiB displacement has the same low 32 bits as a saved stack pointer.
                 "4883ec40488d4424104889442408b9ffffffff488b54cc108b42fc4883c440c3",
                 // A suspect zero is not the base of AND with a normal register constant.
                 "b801000000488d40ff48baffffffffffffff1f4821c248ffc24883e2fc8974d4c0894424f8c3",
                 // An unknown 32-bit load must not compare equal to the previously copied register.
-                "4189f58b374429ee8944b4a0894424f8c3"
+                "4189f58b374429ee8944b4a0894424f8c3",
+                // Injected XOR and SUB on one unresolved load cannot recover a stack offset.
+                "4883ec20b9400000000f338b47fc8b46f88b4424104883c420c3"
             };
             int setup = p.startTransaction("symbolic address setup");
             try {
@@ -679,7 +701,22 @@ public final class CompareStack {
             injectedReference(p, workers, space.getAddress(0x1000), "R 00001000 00001009 0 -56 ");
             injectedReference(p, workers, space.getAddress(0x1100), "R 00001100 00001121 0 -8 ");
             injectedReference(p, workers, space.getAddress(0x1200), "R 00001200 0000120c 0 -8 ");
-            System.out.println("PASS full-width symbolic memory, suspect masks and subregister identity");
+            var library = p.getCompilerSpec().getPcodeInjectLibrary();
+            var registration = PcodeInjectLibrary.class.getDeclaredMethod("registerProgramInject", List.class);
+            registration.setAccessible(true);
+            var saved = library.getProgramPayloads();
+            List<InjectPayloadSleigh> originals = saved == null ? List.of() : List.of(saved);
+            List<InjectPayloadSleigh> replacement = new ArrayList<>(originals);
+            replacement.removeIf(payload -> "rdpmc".equals(payload.getName()));
+            replacement.add(new RuntimeCounterPayload());
+            registration.invoke(library, replacement);
+            try {
+                injectedReference(p, workers, space.getAddress(0x1300), "R 00001300 00001311 1 -16 ");
+            }
+            finally {
+                registration.invoke(library, originals);
+            }
+            System.out.println("PASS full-width symbolic memory, suspect masks and unresolved identities");
         }
         finally {
             builder.dispose();

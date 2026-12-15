@@ -276,16 +276,19 @@ fn comparison_signed(arg: Input, value: Value) -> i64 {
 // Opcodes are Ghidra PcodeOp values. Operations that cannot preserve a
 // displacement invalidate their output instead of fabricating an address.
 fn calculate(op: i32, a: Value, b: Value, left: Input, right: Input, out: i32, sp_size: i32,
-        same: bool) -> Value {
+        same_register: bool) -> Value {
     let size = width(left.id);
     let unknown = Value { .. };
     if out == 0 { return unknown; }
-    if (op == 26 || op == 20) && same { return number(0); }
+    // Stock's XOR shortcut compares the input registers themselves.
+    // Unresolved memory/unique values do not become zero by sharing storage.
+    if op == 26 && same_register { return number(0); }
     if op == 1 { return a; }
     if op == 67 {
         // SEGMENTOP explicitly gives an existing symbolic offset the output width.
         return if symbolic(a) && a.size >= 0 { Value { a.bits, a.kind, out } } else { a };
     }
+    if op == 20 && a.kind != UNKNOWN && a == b { return number(0); }
     if a.kind == UNKNOWN || a.kind == CALLEE || b.kind == CALLEE { return unknown; }
     let x = a.bits;
     let y = b.bits;
@@ -318,7 +321,6 @@ fn calculate(op: i32, a: Value, b: Value, left: Input, right: Input, out: i32, s
     }
     if symbolic(a) || symbolic(b) {
         if symbolic(a) && symbolic(b) {
-            if a == b && op == 20 { return number(0); }
             if a == b && (op == 27 || op == 28) { return a; }
             return unknown;
         }
@@ -361,6 +363,8 @@ fn calculate(op: i32, a: Value, b: Value, left: Input, right: Input, out: i32, s
             Value { (x | y) & m, kind }
         },
         29 => Value { (x << shift) & m, a.kind },
+        // Stock uses Java's >> for INT_RIGHT and >>> after signed input
+        // recovery for INT_SRIGHT; retain that behavior rather than emulating the opcode names.
         30 => number(((x as! i64 >> shift) as! u64) & m),
         31 => number((sx as! u64 >> shift) & m),
         32 => number((x * y) & m),
