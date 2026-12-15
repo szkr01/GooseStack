@@ -110,7 +110,9 @@ public final class CompareStack {
                 // A suspect zero OR mask must not yield a trusted stack index.
                 "4883ec4031db83cbff895c24184863442418488d4c84288b014883c440c3",
                 // Stock still treats a reconstructed byte as unsigned in a signed comparison.
-                "4883ec40c644241080807c2410007807488d4c2418eb05488d4c24288b014883c440c3"
+                "4883ec40c644241080807c2410007807488d4c2418eb05488d4c24288b014883c440c3",
+                // A regular recursive call still applies its ABI rather than entering an inline scope.
+                "85c974104883ec28ffc9e8f1ffffff4883c428c38b442408c3"
             });
             fixtures(ProgramBuilder._X86, "windows", workers, new String[] {
                 "5589e583ec108b45088945fc8b45fcc9c3",

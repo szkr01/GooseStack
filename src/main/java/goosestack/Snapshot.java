@@ -532,7 +532,7 @@ final class Snapshot {
         out.put(lea ? register(ins.getRegister(0)) : 0);
         PcodeOp[] original = ins.getPcode(true);
         Injection.InstructionCode expanded = injection.expand(ins, original);
-        List<PcodeOp> ops = expanded.ops();
+        PcodeOp[] ops = expanded.ops();
         inGuardedInstruction = !expanded.guards().isEmpty();
         boolean memory = lea;
         int loadWidth = 0;
@@ -596,7 +596,7 @@ final class Snapshot {
             }
             out.set(at, out.size() - at - 1);
         }
-        out.put(ops.size());
+        out.put(ops.length);
         for (PcodeOp op : ops) {
             int type = op.getOpcode();
             boolean injected = expanded.inserted().contains(op);

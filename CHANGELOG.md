@@ -13,6 +13,7 @@
 - Report differences from large comparison runs without quadratic list scans.
 - Resolve larger calculated RAM tables within bounded native retries.
 - Avoid redundant variable conflict scans for disjoint additions to empty stack frames.
+- Avoid allocating injection metadata for ordinary instructions and reuse compiler payload lookups.
 
 ### Fixed
 

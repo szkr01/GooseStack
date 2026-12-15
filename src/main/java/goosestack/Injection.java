@@ -9,7 +9,7 @@ import ghidra.program.model.pcode.*;
 
 /** Materialize compiler-provided P-code, keeping relative jumps local to each emitted snippet. */
 final class Injection {
-    record InstructionCode(List<PcodeOp> ops, Set<PcodeOp> inserted, Map<PcodeOp, Resume> resumes,
+    record InstructionCode(PcodeOp[] ops, Set<PcodeOp> inserted, Map<PcodeOp, Resume> resumes,
         Map<PcodeOp, Integer> returnEnds, Map<PcodeOp, Guard> guards,
         Map<PcodeOp, List<ComputedFixup>> computed, Set<PcodeOp> commits) {}
     record ComputedFixup(Address target, int start) {}
@@ -26,6 +26,9 @@ final class Injection {
     private final boolean modeMarkerIsNoop;
     private final InjectPayload defaultReturn;
     private final boolean sharedIndirectReturn;
+    private final boolean hasReturnPayload;
+    private final Map<PrototypeModel, Optional<InjectPayload>> returns = new IdentityHashMap<>();
+    private final Map<Integer, Optional<InjectPayload>> userops = new HashMap<>();
     private final List<Function> fixups = new ArrayList<>();
 
     Injection(Program program, PrototypeModel defaultModel, boolean modeMarkerIsNoop) {
@@ -34,6 +37,8 @@ final class Injection {
         this.modeMarkerIsNoop = modeMarkerIsNoop;
         library = program.getCompilerSpec().getPcodeInjectLibrary();
         defaultReturn = returnPayload(defaultModel);
+        hasReturnPayload = defaultReturn != null ||
+            Arrays.stream(program.getCompilerSpec().getCallingConventions()).anyMatch(model -> returnPayload(model) != null);
         sharedIndirectReturn = (defaultReturn == null || defaultReturn.getClass() == InjectPayloadSleigh.class)
             && Arrays.stream(program.getCompilerSpec().getCallingConventions())
                 .allMatch(model -> returnPayload(model) == null || returnPayload(model) == defaultReturn);
@@ -50,14 +55,16 @@ final class Injection {
         // Common path: no P-code replacement means no lists or metadata to maintain.
         boolean needs = false;
         for (PcodeOp op : original) {
-            if (op.getOpcode() == PcodeOp.CALLOTHER || op.getOpcode() == PcodeOp.CALL ||
-                ((defaultReturn != null || !fixups.isEmpty()) && op.getOpcode() == PcodeOp.CALLIND)) {
+            int opcode = op.getOpcode();
+            if ((opcode == PcodeOp.CALLOTHER && userPayload(op) != null) ||
+                (opcode == PcodeOp.CALL && (hasReturnPayload || !fixups.isEmpty())) ||
+                (opcode == PcodeOp.CALLIND && (defaultReturn != null || !fixups.isEmpty()))) {
                 needs = true;
                 break;
             }
         }
         if (!needs) {
-            return new InstructionCode(Arrays.asList(original), Set.of(), Map.of(), Map.of(), Map.of(), Map.of(),
+            return new InstructionCode(original, Set.of(), Map.of(), Map.of(), Map.of(), Map.of(),
                 Set.of());
         }
         var output = new ArrayList<PcodeOp>(original.length);
@@ -76,7 +83,8 @@ final class Injection {
                 raw.fallthrough() < 0 ? -1 : positions[Math.min(raw.fallthrough(), original.length)],
                 raw.taken() < 0 ? -1 : positions[Math.min(raw.taken(), original.length)]));
         }
-        return new InstructionCode(output, inserted, resumes, returnEnds, guards, computed, commits);
+        return new InstructionCode(output.toArray(PcodeOp[]::new), inserted, resumes, returnEnds, guards, computed,
+            commits);
     }
 
     private int[] emit(Instruction ins, PcodeOp[] chunk, List<PcodeOp> output, Set<PcodeOp> inserted,
@@ -283,7 +291,8 @@ final class Injection {
         if (model == null) {
             return null;
         }
-        return library.getPayload(InjectPayload.CALLMECHANISM_TYPE, model.getName() + "@@inject_uponreturn");
+        return returns.computeIfAbsent(model, m -> Optional.ofNullable(library.getPayload(
+            InjectPayload.CALLMECHANISM_TYPE, m.getName() + "@@inject_uponreturn"))).orElse(null);
     }
 
     private InjectPayload userPayload(PcodeOp op) {
@@ -291,15 +300,18 @@ final class Injection {
         if (id < 0 || id >= program.getLanguage().getNumberOfUserDefinedOpNames()) {
             return null;
         }
-        String name = program.getLanguage().getUserDefinedOpName(id);
-        // These incidental, self-copy mode markers have no stack effect.
-        if (modeMarkerIsNoop && name.equals("setISAMode")) {
-            return null;
-        }
-        if (name.equals("segment")) {
-            return library.getPayload(InjectPayload.EXECUTABLEPCODE_TYPE, "segment_pcode");
-        }
-        return library.getPayload(InjectPayload.CALLOTHERFIXUP_TYPE, name);
+        return userops.computeIfAbsent(id, i -> {
+            String name = program.getLanguage().getUserDefinedOpName(i);
+            // The stock ARM/MIPS mode markers are self-copies. A program
+            // compiler extension can replace them with a different payload.
+            if (modeMarkerIsNoop && name.equals("setISAMode") &&
+                !library.hasProgramPayload(name, InjectPayload.CALLOTHERFIXUP_TYPE)) {
+                return Optional.empty();
+            }
+            return Optional.ofNullable(name.equals("segment")
+                ? library.getPayload(InjectPayload.EXECUTABLEPCODE_TYPE, "segment_pcode")
+                : library.getPayload(InjectPayload.CALLOTHERFIXUP_TYPE, name));
+        }).orElse(null);
     }
 
     private PcodeOp[] materialize(InjectPayload payload, Instruction ins, Address target, PcodeOp userop,
