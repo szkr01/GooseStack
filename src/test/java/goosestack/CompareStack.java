@@ -653,6 +653,7 @@ public final class CompareStack {
                     check(initial, snapshot(p));
                 }
             }
+            nativePoolCheck(p, f, workers);
             run(p, analyzer, workers, 1, selection);
             require(analyzer.statistics().nativeFunctions() == 1, "overlapping selection missed entry");
             List<String> first = snapshot(p);
@@ -691,6 +692,65 @@ public final class CompareStack {
         finally {
             p.endTransaction(tx, false);
         }
+    }
+
+    private static void nativePoolCheck(Program p, Function function, int workers) throws Exception {
+        var input = new Packet();
+        input.put(Packet.MAGIC);
+        input.put(workers);
+        input.put(1);
+        int length = input.size();
+        input.put(0);
+        var job = new Snapshot(p, true, false).write(input, function,
+            function.getVariables(VariableFilter.STACK_VARIABLE_FILTER), MONITOR);
+        input.set(length, input.size() - length - 1);
+        var jobs = List.of(job);
+        NativeBatch.Session reused;
+        long pid;
+        try (var first = NativeBatch.lease()) {
+            reused = first.session();
+            require(!WriteBack.decode(reused.run(input, MONITOR), jobs)[0].unsupported(),
+                "warm process did not analyze fixture");
+            pid = reused.processId();
+            first.keep();
+        }
+        ProcessHandle old = ProcessHandle.of(pid).orElseThrow();
+        try (var next = NativeBatch.lease(); var concurrent = NativeBatch.lease()) {
+            require(next.session() == reused && next.session().processId() == pid,
+                "sequential inputs did not reuse the native engine");
+            require(concurrent.session() != reused, "concurrent inputs shared a native stream");
+            require(!WriteBack.decode(next.session().run(input, MONITOR), jobs)[0].unsupported(),
+                "reused process did not analyze fixture");
+            var cancelDuringExchange = new TaskMonitorAdapter(true) {
+                private int polls;
+
+                @Override
+                public void checkCancelled() throws CancelledException {
+                    if (++polls == 2) {
+                        cancel();
+                    }
+                    super.checkCancelled();
+                }
+            };
+            try {
+                next.session().run(input, cancelDuringExchange);
+                throw new AssertionError("Native request cancellation was ignored");
+            }
+            catch (CancelledException expected) {
+                next.keep();  // Even a caller mistake cannot put a dead process back in the pool.
+            }
+        }
+        old.onExit().get(10, java.util.concurrent.TimeUnit.SECONDS);
+        ProcessHandle expiring;
+        try (var after = NativeBatch.lease()) {
+            require(after.session() != reused, "cancelled engine was borrowed again");
+            WriteBack.decode(after.session().run(input, MONITOR), jobs);
+            expiring = ProcessHandle.of(after.session().processId()).orElseThrow();
+            after.keep();
+        }
+        expiring.onExit().get(12, java.util.concurrent.TimeUnit.SECONDS);
+        require(!expiring.isAlive(), "idle native engine was not reaped");
+        System.out.println("PASS native engine reuse, isolated leases, cancellation and idle exit");
     }
 
     private static long count(List<String> list, String prefix) {

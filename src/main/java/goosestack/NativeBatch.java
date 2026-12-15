@@ -1,6 +1,9 @@
 package goosestack;
 
 import java.io.*;
+import java.nio.file.Files;
+import java.nio.file.attribute.BasicFileAttributes;
+import java.nio.file.attribute.FileTime;
 import java.util.concurrent.*;
 
 import ghidra.framework.Application;
@@ -10,6 +13,19 @@ import ghidra.util.task.TaskMonitor;
 
 /** A framed subprocess keeps native failures isolated and program snapshots off disk. */
 final class NativeBatch {
+    private static final int IDLE_SECONDS = 5;
+    private static final Object POOL = new Object();
+    private static Idle idle;
+
+    private record Idle(Session session, long expires) {}
+    private record Engine(File file, long size, FileTime modified, Object fileKey) {}
+
+    private static Engine engine() throws IOException {
+        File file = executable();
+        var attrs = Files.readAttributes(file.toPath(), BasicFileAttributes.class);
+        return new Engine(file, attrs.size(), attrs.lastModifiedTime(), attrs.fileKey());
+    }
+
     private static File executable() throws IOException {
         String name = "goosestack" + Platform.CURRENT_PLATFORM.getExecutableExtension();
         File file = Application.getOSFile("GooseStack", name);
@@ -35,9 +51,96 @@ final class NativeBatch {
         }
     }
 
+    static Lease lease() {
+        Idle candidate;
+        synchronized (POOL) {
+            candidate = idle;
+            idle = null;
+        }
+        if (candidate != null) {
+            Session session = candidate.session();
+            if (System.nanoTime() - candidate.expires() < 0 && session.matchesInstalledEngine()) {
+                return new Lease(session);
+            }
+            session.close();
+        }
+        return new Lease(new Session());
+    }
+
+    private static void recycle(Session session) {
+        Idle next = new Idle(session, System.nanoTime() + TimeUnit.SECONDS.toNanos(IDLE_SECONDS));
+        Idle previous;
+        synchronized (POOL) {
+            previous = idle;
+            idle = next;
+        }
+        if (previous != null) {
+            previous.session().close();
+        }
+        CompletableFuture.delayedExecutor(IDLE_SECONDS, TimeUnit.SECONDS, Runnable::run).execute(() -> {
+            synchronized (POOL) {
+                if (idle != next) {
+                    return; // A borrower or a newer lease already owns it.
+                }
+                idle = null;
+            }
+            session.close();
+        });
+    }
+
+    static final class Lease implements AutoCloseable {
+        private Session session;
+        private boolean keep;
+
+        Lease(Session session) {
+            this.session = session;
+        }
+
+        Session session() {
+            return session;
+        }
+
+        void keep() {
+            keep = true;
+        }
+
+        @Override
+        public void close() {
+            Session released = session;
+            if (released == null) {
+                return;
+            }
+            session = null;
+            if (keep && released.running()) {
+                recycle(released);
+            }
+            else {
+                released.close();
+            }
+        }
+    }
+
     static final class Session implements AutoCloseable {
         private Process child;
+        private Engine started;
         private boolean closed;
+
+        private boolean running() {
+            return !closed && child != null && child.isAlive();
+        }
+
+        private boolean matchesInstalledEngine() {
+            try {
+                return running() && started.equals(engine());
+            }
+            catch (IOException | SecurityException e) {
+                return false;
+            }
+        }
+
+        long processId() {
+            return child == null ? -1 : child.pid();
+        }
 
         byte[] run(Packet input, TaskMonitor monitor) throws IOException, CancelledException {
             monitor.checkCancelled();
@@ -45,7 +148,8 @@ final class NativeBatch {
                 throw new IOException("GooseStack session is closed");
             }
             if (child == null) {
-                child = new ProcessBuilder(executable().getAbsolutePath())
+                started = engine();
+                child = new ProcessBuilder(started.file().getAbsolutePath())
                     .redirectError(ProcessBuilder.Redirect.INHERIT).start();
             }
             Process process = child;

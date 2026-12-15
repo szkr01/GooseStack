@@ -58,8 +58,12 @@ public final class GooseStackAnalyzer extends AbstractAnalyzer {
     @Override
     public boolean added(Program program, AddressSetView set, TaskMonitor monitor, MessageLog log)
             throws CancelledException {
-        try (var session = new NativeBatch.Session()) {
-            return analyze(program, set, monitor, log, session);
+        try (var lease = NativeBatch.lease()) {
+            boolean success = analyze(program, set, monitor, log, lease.session());
+            if (success) {
+                lease.keep();
+            }
+            return success;
         }
     }
 

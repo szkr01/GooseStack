@@ -6,6 +6,10 @@
 
 - Select context-independent return injections by the resolved indirect call's calling convention.
 
+### Changed
+
+- Reuse at most one idle native engine between nearby analysis passes and reap it automatically.
+
 ### Fixed
 
 - Match the stock symbolic propagator's division, remainder and signed overflow behavior.

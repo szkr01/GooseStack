@@ -26,7 +26,18 @@ nested inline calls, direct and indirect compiler fixups, literal and runtime
 userops, segmented and overlay memory, mapped registers, delay slots and
 preservation of pre-existing analysis data.
 
+## Native process reuse
+
+One idle engine is kept for up to five seconds after a successful analysis pass.
+Concurrent analyses use separate engines. A cancelled exchange, failed exchange
+or changed executable cannot leave a reusable process in the pool. The fixture
+checks reuse of the same process, isolation between leases, cancellation and
+idle exit on both build hosts.
+
 ## Real ELF examples
+
+The measurements in this section and the Windows scaling baseline are from
+`v0.1.0-beta.2`.
 
 Debian Bookworm coreutils 9.1-1 **wc** and **sort** matched stock on all eight
 inputs, with no delegation and 1,563 natively analyzed functions. The full
