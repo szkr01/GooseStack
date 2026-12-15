@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.1.0-beta.2] - 2026-12-15
+
 ### Added
 
 - Dispatch branched compiler fixups for resolved computed calls and imports.
