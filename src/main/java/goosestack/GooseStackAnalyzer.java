@@ -119,6 +119,13 @@ public final class GooseStackAnalyzer extends AbstractAnalyzer {
                 }
                 catch (Snapshot.Unsupported e) {
                     packet.truncate(pos);
+                    // An imported symbol may have a one-byte placeholder body.
+                    // Stack cannot run a trace or update a frame without an
+                    // entry instruction or any existing stack variables.
+                    if (stack.length == 0 && "missing entry".equals(e.getMessage())) {
+                        skipped++;
+                        continue;
+                    }
                     if (snapshot.hasInlineFunctions() && !jobs.isEmpty()) {
                         deferred = f;
                         break;

@@ -226,9 +226,20 @@ fn memory_key(pointer: Value) -> i64 {
 
 fn boolean(b: bool) -> Value { number(if b { 1 } else { 0 }) }
 
+fn comparison_signed(arg: Input, value: Value) -> i64 {
+    let size = width(arg.id);
+    // Stock passes through literal and suspect varnodes unchanged. Ordinary
+    // reconstructed byte values come from a 0..255 cache, even on signed reads.
+    if arg.id < 0 { return arg.immediate as! i64; }
+    if size == 1 || value.kind == SUSPECT { return value.bits as! i64; }
+    return signed(value.bits, size);
+}
+
 // Opcodes are Ghidra PcodeOp values. Operations that cannot preserve a
 // displacement invalidate their output instead of fabricating an address.
-fn calculate(op: i32, a: Value, b: Value, size: i32, out: i32, sp_size: i32, same: bool) -> Value {
+fn calculate(op: i32, a: Value, b: Value, left: Input, right: Input, out: i32, sp_size: i32,
+        same: bool) -> Value {
+    let size = width(left.id);
     let unknown = Value { .. };
     if out == 0 { return unknown; }
     if (op == 26 || op == 20) && same { return number(0); }
@@ -280,8 +291,8 @@ fn calculate(op: i32, a: Value, b: Value, size: i32, out: i32, sp_size: i32, sam
     match op {
         11 => boolean(x == y),
         12 => boolean(x != y),
-        13 => boolean(sx < sy),
-        14 => boolean(sx <= sy),
+        13 => boolean(comparison_signed(left, a) < comparison_signed(right, b)),
+        14 => boolean(comparison_signed(left, a) <= comparison_signed(right, b)),
         15 => boolean(x < y),
         16 => boolean(x <= y),
         19 => Value { (x + y) & m, if suspect && a != b { SUSPECT } else { NUMBER } },
@@ -291,7 +302,12 @@ fn calculate(op: i32, a: Value, b: Value, size: i32, out: i32, sp_size: i32, sam
         23 => boolean(((x ^ y) & (x ^ (x - y)) & sign) != 0),
         26 => number((x ^ y) & m),
         27 => number(x & y & m),
-        28 => number((x | y) & m),
+        28 => {
+            // VarnodeContext swaps numeric arguments, retaining the right
+            // operand's space, except that OR with suspect zero taints it.
+            let kind = if x == 0 && a.kind == SUSPECT { SUSPECT } else { b.kind };
+            Value { (x | y) & m, kind }
+        },
         29 => Value { (x << shift) & m, a.kind },
         30 => number(((x as! i64 >> shift) as! u64) & m),
         31 => number((sx as! u64 >> shift) & m),

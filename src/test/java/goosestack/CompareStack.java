@@ -106,7 +106,11 @@ public final class CompareStack {
                 "48894424e8c3",
                 // The same fixup through a computed internal and external target.
                 "4883ec28b900170000ffd1894424184883c428c3",
-                "4883ec28ff1506060000894424184883c428c3"
+                "4883ec28ff1506060000894424184883c428c3",
+                // A suspect zero OR mask must not yield a trusted stack index.
+                "4883ec4031db83cbff895c24184863442418488d4c84288b014883c440c3",
+                // Stock still treats a reconstructed byte as unsigned in a signed comparison.
+                "4883ec40c644241080807c2410007807488d4c2418eb05488d4c24288b014883c440c3"
             });
             fixtures(ProgramBuilder._X86, "windows", workers, new String[] {
                 "5589e583ec108b45088945fc8b45fcc9c3",
@@ -740,6 +744,7 @@ public final class CompareStack {
         var functions = p.getFunctionManager().getFunctions(true);
         int compared = 0, differences = 0;
         Map<String, Integer> skipped = new TreeMap<>();
+        int noInstruction = 0;
         while (functions.hasNext()) {
             List<Snapshot.Job> jobs = new ArrayList<>();
             Packet input = new Packet();
@@ -751,6 +756,10 @@ public final class CompareStack {
                 if (f.isThunk()) {
                     continue;
                 }
+                if (p.getListing().getInstructionAt(f.getEntryPoint()) == null) {
+                    noInstruction++;
+                    continue;
+                }
                 int pos = input.size();
                 try {
                     input.put(0);
@@ -759,7 +768,10 @@ public final class CompareStack {
                     input.set(pos, input.size() - pos - 1);
                 }
                 catch (Snapshot.Unsupported e) {
-                    skipped.merge(e.getMessage(), 1, Integer::sum);
+                    int count = skipped.merge(e.getMessage(), 1, Integer::sum);
+                    if (count <= 3) {
+                        System.out.printf("DEPTH SKIP %s %s%n", f.getEntryPoint(), e.getMessage());
+                    }
                     input.truncate(pos);
                 }
             }
@@ -773,7 +785,11 @@ public final class CompareStack {
             }
             for (int i = 0; i < jobs.size(); i++) {
                 if (reply[i].unsupported()) {
-                    skipped.merge(reply[i].reason(), 1, Integer::sum);
+                    int count = skipped.merge(reply[i].reason(), 1, Integer::sum);
+                    if (count <= 3) {
+                        System.out.printf("DEPTH SKIP %s %s %s%n", jobs.get(i).function().getEntryPoint(),
+                            reply[i].reason(), reply[i].probes().stream().limit(4).toList());
+                    }
                     continue;
                 }
                 var job = jobs.get(i);
@@ -797,8 +813,8 @@ public final class CompareStack {
                 }
             }
         }
-        System.out.printf("Depths compared=%d differences=%d skippedFunctions=%s%n",
-            compared, differences, skipped);
+        System.out.printf("Depths compared=%d differences=%d skippedFunctions=%s noEntryInstruction=%d%n",
+            compared, differences, skipped, noInstruction);
         require(compared > 0 && differences == 0, "stack depth mismatch");
     }
 

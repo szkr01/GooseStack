@@ -15,6 +15,8 @@
 
 - Preserve existing outlying stack slots and references without extending the range for newly inferred references.
 - Match which register writes survive a resumed P-code branch after an injection.
+- Match suspect constants and byte-width comparisons in the stock symbolic propagator.
+- Skip imported symbols with neither an entry instruction nor an existing stack frame.
 
 ## [0.1.0-beta.1] - 2026-12-15
 

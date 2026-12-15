@@ -322,7 +322,7 @@ fn walk(words: const i32[:], code: Instruction[:], ops: Op[:], entry: i32, sp: i
                     let a = read(mem, op.a);
                     let b = read(mem, op.b);
                     let same = op.a.id > 0 && op.a.id == op.b.id;
-                    let v = calculate(op.code, a, b, width(op.a.id), width(op.dest), width(sp), same);
+                    let v = calculate(op.code, a, b, op.a, op.b, width(op.dest), width(sp), same);
                     write(mem, op.dest, v);
                 }
             }
