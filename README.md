@@ -70,4 +70,4 @@ On Linux, run the equivalent check with the native package and `wc`:
 bash tools/smoke.sh
 ```
 
-See [CHANGELOG.md](CHANGELOG.md) and [third-party notices](THIRD_PARTY.md).
+See [validation results](docs/validation.md), [CHANGELOG.md](CHANGELOG.md) and [third-party notices](THIRD_PARTY.md).
