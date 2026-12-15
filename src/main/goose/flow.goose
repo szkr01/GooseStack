@@ -181,11 +181,19 @@ fn walk(words: const i32[:], code: Instruction[:], ops: Op[:], entry: i32, sp: i
                         }
                         let target = min(ins.end, at - 1 + op.dest);
                         if op.code == 5 {
-                            fork(pending, mem, pc, pc, if taken { at } else { target }, extra, scope);
+                            let resume = if taken {
+                                if op.raw_fall < 0 { at } else { ins.first + op.raw_fall }
+                            } else {
+                                if op.raw_taken < 0 { target } else { ins.first + op.raw_taken }
+                            };
+                            fork(pending, mem, pc, pc, resume, extra, scope);
                         }
                         if taken { at = target; }
                     } else {
-                        if taken && op.code == 5 { fork(pending, mem, pc, pc, at, extra, scope); }
+                        if taken && op.code == 5 {
+                            let resume = if op.raw_fall < 0 { at } else { ins.first + op.raw_fall };
+                            fork(pending, mem, pc, pc, resume, extra, scope);
+                        }
                         fork(pending, mem, pc, op.dest, -1, extra, scope);
                         if taken { next = -1; break; }
                     }

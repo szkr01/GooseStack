@@ -3,7 +3,10 @@ import values;
 // Instructions share one flat operation array. Variable-length operand lists,
 // call metadata and indirect destinations remain in the immutable input.
 struct Reader { words: const i32[:], at: i64 }
-struct Op { code: i32, dest: i32, a: Input, b: Input, data: i64 }
+struct Op {
+    code: i32, dest: i32, a: Input, b: Input, data: i64,
+    raw_fall: i32 = -1, raw_taken: i32 = -1
+}
 struct Instruction {
     first: i64, end: i64, next: i32, flags: i32, lea: i32,
     operands: i64, count: i32, access: i32, prototype: i32, byte_hash: i32,
@@ -70,7 +73,13 @@ fn instructions(r: Reader&, n: i32, flags: i32, code: Instruction[>..]&, ops: Op
                 4..6 => {
                     op.data = r.word();
                     op.dest = r.word();
-                    if kind == 5 { op.a = r.input(); }
+                    if kind == 5 {
+                        op.a = r.input();
+                        if (tag & 256) != 0 {
+                            op.raw_fall = r.word();
+                            op.raw_taken = r.word();
+                        }
+                    }
                 },
                 6 => {
                     let targets = r.word();

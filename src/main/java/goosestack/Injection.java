@@ -1,0 +1,193 @@
+package goosestack;
+
+import java.util.*;
+
+import ghidra.program.model.address.Address;
+import ghidra.program.model.lang.*;
+import ghidra.program.model.listing.*;
+import ghidra.program.model.pcode.*;
+
+/** Materialize compiler-provided P-code, keeping relative jumps local to each emitted snippet. */
+final class Injection {
+    record InstructionCode(List<PcodeOp> ops, Set<PcodeOp> inserted, Map<PcodeOp, Resume> resumes) {}
+    record Resume(int fallthrough, int taken) {}
+    private record Branch(int output, int target, PcodeOp op) {}
+
+    private final Program program;
+    private final PcodeInjectLibrary library;
+    private final PrototypeModel defaultModel;
+    private final boolean modeMarkerIsNoop;
+
+    Injection(Program program, PrototypeModel defaultModel, boolean modeMarkerIsNoop) {
+        this.program = program;
+        this.defaultModel = defaultModel;
+        this.modeMarkerIsNoop = modeMarkerIsNoop;
+        library = program.getCompilerSpec().getPcodeInjectLibrary();
+    }
+
+    InstructionCode expand(Instruction ins, PcodeOp[] original) {
+        // Common path: no P-code replacement means no lists or metadata to maintain.
+        boolean needs = false;
+        for (PcodeOp op : original) {
+            if (op.getOpcode() == PcodeOp.CALLOTHER || op.getOpcode() == PcodeOp.CALL) {
+                needs = true;
+                break;
+            }
+        }
+        if (!needs) {
+            return new InstructionCode(Arrays.asList(original), Set.of(), Map.of());
+        }
+        var output = new ArrayList<PcodeOp>(original.length);
+        Set<PcodeOp> inserted = Collections.newSetFromMap(new IdentityHashMap<>());
+        Map<PcodeOp, Resume> rawResumes = new IdentityHashMap<>();
+        int[] positions = emit(ins, original, output, inserted, rawResumes, new HashSet<>(), 0);
+        Map<PcodeOp, Resume> resumes = new IdentityHashMap<>();
+        for (var entry : rawResumes.entrySet()) {
+            var raw = entry.getValue();
+            resumes.put(entry.getKey(), new Resume(
+                raw.fallthrough() < 0 ? -1 : positions[Math.min(raw.fallthrough(), original.length)],
+                raw.taken() < 0 ? -1 : positions[Math.min(raw.taken(), original.length)]));
+        }
+        return new InstructionCode(output, inserted, resumes);
+    }
+
+    private int[] emit(Instruction ins, PcodeOp[] chunk, List<PcodeOp> output, Set<PcodeOp> inserted,
+            Map<PcodeOp, Resume> resumes, Set<Address> activeFixups, int depth) {
+        if (depth > 32 || output.size() > 16384) {
+            throw new Snapshot.Unsupported("injection expansion limit");
+        }
+        int[] positions = new int[chunk.length + 1];
+        var branches = new ArrayList<Branch>();
+        int stockOrigin = 0;
+        for (int index = 0; index < chunk.length; index++) {
+            PcodeOp op = chunk[index];
+            positions[index] = output.size();
+            switch (op.getOpcode()) {
+                case PcodeOp.CALL -> {
+                    Address dest = op.getInput(0).getAddress();
+                    Function target = program.getFunctionManager().getFunctionAt(dest);
+                    if (target != null && target.getCallFixup() != null && activeFixups.add(dest)) {
+                        InjectPayload fixup = library.getPayload(InjectPayload.CALLFIXUP_TYPE, target.getCallFixup());
+                        PcodeOp[] replacement = materialize(fixup, ins, target.getEntryPoint(), null);
+                        if (replacement != null && replacement.length != 0) {
+                            emit(ins, replacement, output, inserted, resumes, activeFixups, depth + 1);
+                            stockOrigin = index + 1 - replacement.length;
+                            activeFixups.remove(dest);
+                            continue;
+                        }
+                        activeFixups.remove(dest);
+                    }
+                    output.add(op);
+                    if (target == null || !target.isInline()) {
+                        PrototypeModel model = target == null ? null : target.getCallingConvention();
+                        InjectPayload payload = returnPayload(model == null ? defaultModel : model);
+                        PcodeOp[] replacement = materialize(payload, ins, dest, null);
+                        if (replacement != null && replacement.length != 0) {
+                            emit(ins, replacement, output, inserted, resumes, activeFixups, depth + 1);
+                            stockOrigin = index + 1 - replacement.length;
+                        }
+                    }
+                }
+                case PcodeOp.CALLOTHER -> {
+                    InjectPayload payload = userPayload(op);
+                    PcodeOp[] replacement = materialize(payload, ins, null, op);
+                    if (replacement != null) {
+                        emit(ins, replacement, output, inserted, resumes, activeFixups, depth + 1);
+                        stockOrigin = index + 1 - replacement.length;
+                    }
+                    else {
+                        output.add(op);
+                    }
+                }
+                case PcodeOp.BRANCH, PcodeOp.CBRANCH -> {
+                    Varnode dest = op.getInput(0);
+                    if (dest.isConstant()) {
+                        int target = index + (int) dest.getOffset();
+                        if (target >= 0 && target <= chunk.length) {
+                            branches.add(new Branch(output.size(), target, op));
+                        }
+                    }
+                    output.add(op);
+                    if (op.getOpcode() == PcodeOp.CBRANCH && (depth != 0 || stockOrigin != 0)) {
+                        // Ghidra keeps the replacement only on the running path.
+                        // A queued path resumes at the same raw index in the original P-code.
+                        resumes.put(op, new Resume(index + 1 - stockOrigin,
+                            dest.isConstant() ? index + (int) dest.getOffset() - stockOrigin : -1));
+                    }
+                }
+                default -> {
+                    output.add(op);
+                    if (depth != 0 && (op.getOpcode() == PcodeOp.LOAD || op.getOpcode() == PcodeOp.STORE)) {
+                        inserted.add(op);
+                    }
+                }
+            }
+        }
+        positions[chunk.length] = output.size();
+        for (Branch branch : branches) {
+            PcodeOp op = branch.op();
+            Varnode[] inputs = op.getInputs().clone();
+            Varnode dest = inputs[0];
+            long relative = positions[branch.target()] - branch.output();
+            inputs[0] = new Varnode(dest.getAddress().getAddressSpace().getAddress(relative), dest.getSize());
+            var relocated = new PcodeOp(op.getSeqnum(), op.getOpcode(), inputs, op.getOutput());
+            output.set(branch.output(), relocated);
+            var resume = resumes.remove(op);
+            if (resume != null) {
+                resumes.put(relocated, resume);
+            }
+        }
+        return positions;
+    }
+
+    InjectPayload returnPayload(PrototypeModel model) {
+        if (model == null) {
+            return null;
+        }
+        return library.getPayload(InjectPayload.CALLMECHANISM_TYPE, model.getName() + "@@inject_uponreturn");
+    }
+
+    private InjectPayload userPayload(PcodeOp op) {
+        int id = (int) op.getInput(0).getOffset();
+        if (id < 0 || id >= program.getLanguage().getNumberOfUserDefinedOpNames()) {
+            return null;
+        }
+        String name = program.getLanguage().getUserDefinedOpName(id);
+        // These incidental, self-copy mode markers have no stack effect.
+        if (modeMarkerIsNoop && name.equals("setISAMode")) {
+            return null;
+        }
+        return library.getPayload(InjectPayload.CALLOTHERFIXUP_TYPE, name);
+    }
+
+    private PcodeOp[] materialize(InjectPayload payload, Instruction ins, Address target, PcodeOp userop) {
+        if (payload == null) {
+            return null;
+        }
+        InjectContext context = library.buildInjectContext();
+        context.baseAddr = ins.getMinAddress();
+        context.nextAddr = context.baseAddr.add(ins.getDefaultFallThroughOffset());
+        context.callAddr = context.refAddr = target;
+        if (userop != null) {
+            context.inputlist = new ArrayList<>(userop.getNumInputs() - 1);
+            for (int i = 1; i < userop.getNumInputs(); i++) {
+                Varnode value = userop.getInput(i);
+                if (!value.isConstant()) {
+                    throw new Snapshot.Unsupported("state-dependent userop injection");
+                }
+                context.inputlist.add(value);
+            }
+            context.output = new ArrayList<>();
+            if (userop.getOutput() != null) {
+                context.output.add(userop.getOutput());
+            }
+        }
+        try {
+            return payload.getPcode(program, context);
+        }
+        catch (Exception e) {
+            // Ghidra rejects an unavailable injection and keeps the original op.
+            return null;
+        }
+    }
+}

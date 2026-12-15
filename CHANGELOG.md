@@ -12,6 +12,7 @@
 - Windows and Linux x86-64 builds, a headless analyzer switch and a multi-batch benchmark.
 - Single-instruction MIPS delay-slot support, including conditional branches, branch-likely and calls.
 - Isolated package smoke testing on Linux.
+- Native branched direct call fixups, fixed-argument compiler userops and direct call return injections.
 
 ### Changed
 

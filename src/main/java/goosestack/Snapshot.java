@@ -33,7 +33,7 @@ final class Snapshot {
     private final Program program;
     private final Register sp;
     private final boolean x86;
-    private final boolean modeMarkerIsNoop;
+    private final Injection injection;
     private final int flags;
     private final PrototypeModel defaultModel;
     private final Register[] context;
@@ -56,8 +56,8 @@ final class Snapshot {
         sp = program.getCompilerSpec().getStackPointer();
         defaultModel = program.getCompilerSpec().getDefaultCallingConvention();
         String processor = program.getLanguage().getProcessor().toString();
+        injection = new Injection(program, defaultModel, processor.equals("ARM") || processor.equals("MIPS"));
         x86 = processor.equals("x86");
-        modeMarkerIsNoop = processor.equals("ARM") || processor.equals("MIPS");
         flags = (locals ? 1 : 0) | (params ? 2 : 0) | (program.getLanguage().isBigEndian() ? 8 : 0)
             | (traceDepths ? 16 : 0);
         context = program.getProgramContext().getRegistersWithValues();
@@ -151,7 +151,7 @@ final class Snapshot {
             Function target = program.getFunctionManager().getFunctionAt(from[0].getToAddress());
             if (target != null && node.getSize() == program.getDefaultPointerSize()) {
                 out.put(-256 - node.getSize());
-                convention(out, target, true);
+                convention(out, target, true, false);
                 return;
             }
             out.put(0);
@@ -214,7 +214,7 @@ final class Snapshot {
                 if (!ins.getFlowType().isCall()) {
                     continue;
                 }
-                for (PcodeOp op : expandCallFixup(ins, ins.getPcode(true))) {
+                for (PcodeOp op : injection.expand(ins, ins.getPcode(true)).ops()) {
                     if (op.getOpcode() == PcodeOp.CALLIND) {
                         // A computed address can resolve without a listing reference.
                         for (Function callee : inlineFunctions) {
@@ -392,7 +392,7 @@ final class Snapshot {
             Function target = program.getFunctionManager().getFunctionAt(addr);
             if (target != null) {
                 out.wide(value);
-                convention(out, target, true);
+                convention(out, target, true, false);
                 targets++;
             }
         }
@@ -426,7 +426,8 @@ final class Snapshot {
         boolean lea = mnemonic.equals("LEA");
         out.put(lea ? register(ins.getRegister(0)) : 0);
         PcodeOp[] original = ins.getPcode(true);
-        PcodeOp[] ops = flow.isCall() ? expandCallFixup(ins, original) : original;
+        Injection.InstructionCode expanded = injection.expand(ins, original);
+        List<PcodeOp> ops = expanded.ops();
         boolean memory = lea;
         int loadWidth = 0;
         for (PcodeOp op : ops) {
@@ -479,12 +480,12 @@ final class Snapshot {
             }
             out.set(at, out.size() - at - 1);
         }
-        out.put(ops.length);
+        out.put(ops.size());
         for (PcodeOp op : ops) {
             int type = op.getOpcode();
-            boolean injected = original != ops && (type == PcodeOp.LOAD || type == PcodeOp.STORE)
-                && !Arrays.asList(original).contains(op);
-            out.put(injected ? type | 128 : type);
+            boolean injected = expanded.inserted().contains(op);
+            var resume = expanded.resumes().get(op);
+            out.put(type | (injected ? 128 : 0) | (resume != null ? 256 : 0));
             switch (type) {
                 case PcodeOp.BRANCH, PcodeOp.CBRANCH -> {
                     Varnode dest = op.getInput(0);
@@ -493,6 +494,10 @@ final class Snapshot {
                         indices.getOrDefault(dest.getAddress(), -1));
                     if (type == PcodeOp.CBRANCH) {
                         input(out, op.getInput(1));
+                        if (resume != null) {
+                            out.put(resume.fallthrough());
+                            out.put(resume.taken());
+                        }
                     }
                 }
                 case PcodeOp.BRANCHIND -> {
@@ -522,82 +527,12 @@ final class Snapshot {
                             op.getInput(0).getSize() == program.getDefaultPointerSize()) {
                         pointers.add(op.getInput(0).getOffset());
                     }
-                    if (type == PcodeOp.CALLOTHER && hasInjection(op)) {
-                        throw new Unsupported("userop injection");
-                    }
                     out.put(storage(op.getOutput()));
                     input(out, op.getInput(type == PcodeOp.SEGMENTOP ? 2 : 0));
                     input(out, op.getInput(1));
                 }
             }
         }
-    }
-
-    // SLEIGH exposes compiler fixups separately from the instruction P-code.
-    // Expand straight-line replacements, retaining the instruction's own memory
-    // access size and relative branch numbering. More complex injections need
-    // Ghidra's handling of control flow and storage side effects.
-    private PcodeOp[] expandCallFixup(Instruction ins, PcodeOp[] ops) {
-        int index = 0;
-        while (index < ops.length && ops[index].getOpcode() != PcodeOp.CALL) {
-            index++;
-        }
-        if (index == ops.length) {
-            return ops;
-        }
-        Address dest = ops[index].getInput(0).getAddress();
-        Function callee = program.getFunctionManager().getFunctionAt(dest);
-        if (callee == null || callee.getCallFixup() == null) {
-            return ops;
-        }
-        PcodeInjectLibrary library = program.getCompilerSpec().getPcodeInjectLibrary();
-        InjectPayload payload = library.getPayload(InjectPayload.CALLFIXUP_TYPE, callee.getCallFixup());
-        if (payload == null) {
-            throw new Unsupported("missing call fixup");
-        }
-        for (PcodeOp op : ops) {
-            if (op.getOpcode() == PcodeOp.CBRANCH || op.getOpcode() == PcodeOp.BRANCH) {
-                throw new Unsupported("branch around call fixup");
-            }
-        }
-        InjectContext ctx = library.buildInjectContext();
-        ctx.baseAddr = ins.getMinAddress();
-        ctx.nextAddr = ctx.baseAddr.add(ins.getDefaultFallThroughOffset());
-        ctx.callAddr = ctx.refAddr = dest;
-        PcodeOp[] replacement;
-        try {
-            replacement = payload.getPcode(program, ctx);
-        }
-        catch (Exception e) {
-            throw new Unsupported("unavailable call fixup");
-        }
-        if (replacement == null || replacement.length == 0) {
-            throw new Unsupported("empty call fixup");
-        }
-        for (PcodeOp op : replacement) {
-            int type = op.getOpcode();
-            if (type >= PcodeOp.BRANCH && type <= PcodeOp.RETURN && type != PcodeOp.CALLIND) {
-                throw new Unsupported("complex call fixup");
-            }
-        }
-        PcodeOp[] expanded = Arrays.copyOf(ops, ops.length - 1 + replacement.length);
-        System.arraycopy(replacement, 0, expanded, index, replacement.length);
-        System.arraycopy(ops, index + 1, expanded, index + replacement.length, ops.length - index - 1);
-        return expanded;
-    }
-
-    private boolean hasInjection(PcodeOp op) {
-        int id = (int) op.getInput(0).getOffset();
-        if (id < 0 || id >= program.getLanguage().getNumberOfUserDefinedOpNames()) {
-            return true;
-        }
-        String name = program.getLanguage().getUserDefinedOpName(id);
-        // ARM and MIPS define this marker as an incidental self-copy.
-        if (name.equals("setISAMode") && modeMarkerIsNoop) {
-            return false;
-        }
-        return program.getCompilerSpec().getPcodeInjectLibrary()
-            .getPayload(InjectPayload.CALLOTHERFIXUP_TYPE, name) != null;
     }
 
     private void call(Packet out, PcodeOp op, Instruction ins, Address fall) {
@@ -609,11 +544,11 @@ final class Snapshot {
         Integer override = CallDepthChangeInfo.getStackDepthChange(program, ins.getMinAddress());
         out.put(override == null ? Function.UNKNOWN_STACK_DEPTH_CHANGE : override);
         out.put(ins.getLength());
-        convention(out, target, dest == null || !dest.equals(fall));
+        convention(out, target, dest == null || !dest.equals(fall), dest != null);
     }
 
-    private void convention(Packet out, Function target, boolean clobber) {
-        if (target != null && target.isInline() && target.getCallFixup() == null) {
+    private void convention(Packet out, Function target, boolean clobber, boolean resolvedSite) {
+        if (target != null && target.isInline() && (resolvedSite || target.getCallFixup() == null)) {
             // Fixed-size record: kind 2 identifies an inline entry, not a purge.
             out.put(inlineEntries.getOrDefault(target.getEntryPoint(), -1));
             out.put(2);
@@ -621,16 +556,15 @@ final class Snapshot {
             out.put(0);
             return;
         }
-        if (target != null && target.getCallFixup() != null) {
+        if (!resolvedSite && target != null && target.getCallFixup() != null) {
             throw new Unsupported("unexpanded call fixup");
         }
         PrototypeModel model = target == null ? null : target.getCallingConvention();
         if (model == null) {
             model = defaultModel;
         }
-        if (program.getCompilerSpec().getPcodeInjectLibrary().getPayload(
-                InjectPayload.CALLMECHANISM_TYPE, model.getName() + "@@inject_uponreturn") != null) {
-            throw new Unsupported("call mechanism injection");
+        if (!resolvedSite && injection.returnPayload(model) != null) {
+            throw new Unsupported("indirect call mechanism injection");
         }
         out.put(model.getStackshift());
         out.put(model.getExtrapop() == PrototypeModel.UNKNOWN_EXTRAPOP ? 0 : 1);
