@@ -11,7 +11,7 @@ struct Op {
 struct Instruction {
     first: i64, end: i64, next: i32, flags: i32, lea: i32,
     operands: i64, count: i32, access: i32, prototype: i32, byte_hash: i32,
-    delayed: i32 = -1, region: i32 = 0, delay_count: i32 = 0, delay_list: i64 = 0
+    delayed: i32 = -1, region: i32 = 0, delay_count: i32 = 0, delay_list: i64 = 0, view: i32 = 0
 }
 
 fn word(r: Reader&) -> i32 {
@@ -43,6 +43,7 @@ fn input(r: Reader&) -> Input {
 fn instructions(r: Reader&, n: i32, flags: i32, code: Instruction[>..]&, ops: Op[>..]&) {
     for i in n {
         var ins = Instruction { first: ops.len, .. };
+        if (flags & 256) != 0 { ins.view = r.word(); }
         if (flags & 128) != 0 { ins.region = r.word(); }
         if (flags & 32) != 0 {
             ins.prototype = r.word();

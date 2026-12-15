@@ -67,7 +67,7 @@ fn call(mem: Memory&, sp: i32, words: const i32[:], op: Op) -> CallResult {
     var at = op.data + 2;
     if callee.kind == CALLEE { at = callee.bits as i64; }
     if numeric(callee) {
-        let found = mem.callees.get(callee.bits);
+        let found = mem.callees.get(CallAddress { callee.bits, mem.view });
         if found { at = found; }
     }
     let data = words[at..];
@@ -298,6 +298,7 @@ fn walk(words: const i32[:], code: Instruction[:], ops: Op[:], entry: i32, sp: i
         var run = Run {};
         while pc >= 0 && code[pc].region == scope.region {
             let ins = code[pc];
+            mem.view = ins.view;
             committed(mem);
             mem.track_temporary = (ins.flags & 4) != 0;
             if (frame.flags & 32) != 0 && excessive(run, ins) { break; }
@@ -458,7 +459,7 @@ fn analyze(words: const i32[:], result: i32[>..]&) {
     var cells = dictionary<i64, Cell> {};
     var trail: Change[>..<] = [];
     var temporary: Change[>..<] = [];
-    var callees = dictionary<u64, i64> {};
+    var callees = dictionary<CallAddress, i64> {};
     var pages = dictionary<RamPage, i64> {};
     var addressing = dictionary<i32, RamSpace> {};
     var ram_initial = dictionary<i64, Value> {};
@@ -473,6 +474,7 @@ fn analyze(words: const i32[:], result: i32[>..]&) {
     let initial = r.word();
     let initial_at = r.at;
     for i in initial {
+        if (flags & 256) != 0 { r.word(); }
         r.word();
         r.input();
     }
@@ -500,8 +502,9 @@ fn analyze(words: const i32[:], result: i32[>..]&) {
     }
     let targets = r.word();
     for i in targets {
+        let view = if (flags & 256) != 0 { r.word() } else { 0 };
         let address = r.wide();
-        callees.insert(address, r.at);
+        callees.insert(CallAddress { address, view }, r.at);
         r.at += 3;
         let killed = r.word();
         r.at += killed;
@@ -517,9 +520,11 @@ fn analyze(words: const i32[:], result: i32[>..]&) {
     }
     r.at = initial_at;
     for i in initial {
+        mem.view = if (flags & 256) != 0 { r.word() } else { 0 };
         let id = r.word();
         ram_initialize(mem, id, read(mem, r.input()));
     }
+    mem.view = 0;
     var frame = Frame { flags, boundary, width(sp), refs, slots, seen };
     var depths: i32[>..] = [];
     if (flags & 16) != 0 { depths.resize(count, 2147483647); }

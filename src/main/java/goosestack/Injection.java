@@ -222,8 +222,8 @@ final class Injection {
                     }
                     for (Function f : fixups) {
                         Address target = f.getEntryPoint();
-                        if ((!target.isExternalAddress() &&
-                            !target.getAddressSpace().equals(ins.getAddress().getAddressSpace())) ||
+                        if ((!target.isExternalAddress() && !ins.getAddress()
+                            .getNewTruncatedAddress(target.getAddressableWordOffset(), true).equals(target)) ||
                             !expansion.activeFixups.add(target)) {
                             continue;
                         }

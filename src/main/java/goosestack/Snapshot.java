@@ -21,6 +21,7 @@ final class Snapshot {
     static final int BLOCKED = Integer.MAX_VALUE;
     static final int MAX_INSTRUCTIONS = 1 << 18;
     private static final int OPERANDS_ONLY = 8;
+    private static final int MULTIPLE_VIEWS = 256;
 
     static final class Unsupported extends RuntimeException {
         Unsupported(String reason) {
@@ -52,7 +53,6 @@ final class Snapshot {
     private final Set<AddressSpace> declaredSpaces = new LinkedHashSet<>();
     private final List<Register> mappedRegisters = new ArrayList<>();
     private final Map<Address, Integer> registerPages = new HashMap<>();
-    private AddressSpace initialView;
     private final Map<PrototypeModel, Varnode[]> returns = new HashMap<>();
     private final Map<Address, Integer> pages = new HashMap<>();
     private final Map<Integer, Varnode> memoryInputs = new LinkedHashMap<>();
@@ -200,8 +200,8 @@ final class Snapshot {
 
     // Initial values for fixed RAM operands. Writes within the function and path
     // restoration are handled by the same byte store as registers in Goose.
-    private void memoryValue(Packet out, Varnode node) {
-        Address address = initialView.getOverlayAddress(node.getAddress());
+    private void memoryValue(Packet out, Varnode node, AddressSpace view) {
+        Address address = view.getOverlayAddress(node.getAddress());
         if (address.getOffset() == 0 || address.getOffset() == -1L || address.getOffset() == 0xffffffffL) {
             out.put(0);
             return;
@@ -314,7 +314,8 @@ final class Snapshot {
         }
         pages.clear();
         declaredSpaces.clear();
-        initialView = f.getEntryPoint().getAddressSpace();
+        Map<AddressSpace, Integer> views = new LinkedHashMap<>();
+        views.put(f.getEntryPoint().getAddressSpace(), 0);
         inlineEntries.clear();
         memoryInputs.clear();
         pointers.clear();
@@ -344,8 +345,9 @@ final class Snapshot {
                 if (code.size() == MAX_INSTRUCTIONS) {
                     throw new Unsupported("instruction limit");
                 }
-                if (!ins.getAddress().getAddressSpace().equals(initialView)) {
-                    throw new Unsupported("cross-space inline trace");
+                views.computeIfAbsent(ins.getAddress().getAddressSpace(), key -> views.size());
+                if (views.size() > 4096) {
+                    throw new Unsupported("inline address space limit");
                 }
                 hasDelay |= ins.getPrototype().hasDelaySlots();
                 int prototype = ins.getPrototype().hashCode();
@@ -397,8 +399,9 @@ final class Snapshot {
             throw new Unsupported("missing entry");
         }
         StackFrame frame = f.getStackFrame();
+        boolean mixed = views.size() > 1;
         int jobFlags = flags | (frame.growsNegative() ? 4 : 0) | (checkRuns ? 32 : 0) |
-            (hasDelay ? 64 : 0) | (inlineScope ? 128 : 0);
+            (hasDelay ? 64 : 0) | (inlineScope ? 128 : 0) | (mixed ? MULTIPLE_VIEWS : 0);
         out.put(jobFlags);
         out.put(register(sp));
         out.put(frame.getParameterOffset());
@@ -437,13 +440,16 @@ final class Snapshot {
             while (region + 1 < starts.size() && starts.get(region + 1) == i) {
                 region++;
             }
+            Instruction ins = code.get(i);
+            if (mixed) {
+                out.put(views.get(ins.getAddress().getAddressSpace()));
+            }
             if (inlineScope) {
                 out.put(region);
             }
             if ((i & 127) == 0) {
                 monitor.checkCancelled();
             }
-            Instruction ins = code.get(i);
             if (checkRuns) {
                 out.put(ins.getPrototype().hashCode());
                 try {
@@ -481,28 +487,31 @@ final class Snapshot {
         int inputs = out.size();
         out.put(0);
         for (var entryValue : memoryInputs.entrySet()) {
-            out.put(entryValue.getKey());
-            memoryValue(out, entryValue.getValue());
+            memoryValues(out, entryValue.getKey(), entryValue.getValue(), views, mixed);
         }
         // A literal pointer or the value of a read-only cell can identify an
         // import slot. Follow just one additional indirection, never a full dump.
         if (loadsPointers) {
             int width = program.getDefaultPointerSize();
-            for (long value : List.copyOf(pointers)) {
-                Address address = f.getEntryPoint().getNewTruncatedAddress(value, true);
-                if ((address.getOffset() & 4095) + width > 4096 ||
-                        !program.getMemory().contains(address)) {
-                    continue;
-                }
-                Varnode node = new Varnode(address, width);
-                int id = storage(node);
-                if (id >= 0x20000000 && id < 0x40000000 && memoryInputs.putIfAbsent(id, node) == null) {
-                    out.put(id);
-                    memoryValue(out, node);
+            List<Long> initialPointers = List.copyOf(pointers);
+            for (AddressSpace view : views.keySet()) {
+                for (long value : initialPointers) {
+                    Address address = view.getTruncatedAddress(value, true);
+                    if ((address.getOffset() & 4095) + width > 4096 ||
+                            !program.getMemory().contains(address)) {
+                        continue;
+                    }
+                    Address raw = address.getAddressSpace() instanceof OverlayAddressSpace overlay
+                        ? overlay.getOverlayedSpace().getAddress(address.getOffset()) : address;
+                    Varnode node = new Varnode(raw, width);
+                    int id = storage(node);
+                    if (id >= 0x20000000 && id < 0x40000000 && memoryInputs.putIfAbsent(id, node) == null) {
+                        memoryValues(out, id, node, views, mixed);
+                    }
                 }
             }
         }
-        out.set(inputs, memoryInputs.size());
+        out.set(inputs, memoryInputs.size() * views.size());
         // Output pages before their associated addressing metadata; the engine
         // needs complete raw keys before looking up a split input.
         out.put(pages.size());
@@ -517,10 +526,12 @@ final class Snapshot {
             out.put(space.getAddressableUnitSize());
             out.wide(space.getSize() == 64 ? -1L : (1L << space.getSize()) - 1);
             Bounds limit = memoryBounds.get(space);
-            if (initialView instanceof OverlayAddressSpace overlay && overlay.getOverlayedSpace().equals(space)) {
-                Bounds view = memoryBounds.get(initialView);
-                if (view != null) {
-                    limit = limit == null ? view : limit.merge(view);
+            for (AddressSpace view : views.keySet()) {
+                if (view instanceof OverlayAddressSpace overlay && overlay.getOverlayedSpace().equals(space)) {
+                    Bounds bounds = memoryBounds.get(view);
+                    if (bounds != null) {
+                        limit = limit == null ? bounds : limit.merge(bounds);
+                    }
                 }
             }
             out.put(space.getType() == AddressSpace.TYPE_CONSTANT ? 2 : limit == null ? 0 : 1);
@@ -543,38 +554,50 @@ final class Snapshot {
         int table = out.size();
         out.put(0);
         int targets = 0;
-        for (Address address : inlineEntries.keySet()) {
-            if (address.getAddressSpace().equals(f.getEntryPoint().getAddressSpace())) {
-                pointers.add(address.getOffset());
-            }
-        }
         if (hasIndirectCalls) {
+            for (Address address : inlineEntries.keySet()) {
+                pointers.add(address.getAddressableWordOffset());
+            }
             // A computed address need not appear as a literal or a listing
             // reference. Include conventions whose return payload differs.
             if (distinctReturnTargets.size() > 8192) {
                 throw new Unsupported("indirect return target limit");
             }
             for (Address target : distinctReturnTargets) {
-                if (target.getAddressSpace().equals(initialView)) {
-                    pointers.add(target.getAddressableWordOffset());
+                pointers.add(target.getAddressableWordOffset());
+            }
+            for (var view : views.entrySet()) {
+                for (long value : pointers) {
+                    Address address = view.getKey().getTruncatedAddress(value, true);
+                    if (!program.getMemory().contains(address)) {
+                        continue;
+                    }
+                    Function target = program.getFunctionManager().getFunctionAt(address);
+                    if (target != null) {
+                        if (mixed) {
+                            out.put(view.getValue());
+                        }
+                        out.wide(value);
+                        convention(out, target, true, false);
+                        targets++;
+                    }
                 }
-            }
-        }
-        for (long value : pointers) {
-            Address addr = f.getEntryPoint().getNewTruncatedAddress(value, true);
-            if (!program.getMemory().contains(addr)) {
-                continue;
-            }
-            Function target = program.getFunctionManager().getFunctionAt(addr);
-            if (target != null) {
-                out.wide(value);
-                convention(out, target, true, false);
-                targets++;
             }
         }
         out.set(table, targets);
         return new Job(f, code, existing, jobFlags, inlineScope, detachedOperands, traced,
             inheritedOffsets == null ? Set.of() : Set.copyOf(inheritedOffsets));
+    }
+
+    private void memoryValues(Packet out, int token, Varnode node, Map<AddressSpace, Integer> views,
+            boolean mixed) {
+        for (var view : views.entrySet()) {
+            if (mixed) {
+                out.put(view.getValue());
+            }
+            out.put(token);
+            memoryValue(out, node, view.getKey());
+        }
     }
 
     private void inheritOffset(int offset) {
@@ -688,7 +711,8 @@ final class Snapshot {
                     Varnode dest = op.getInput(0);
                     out.put(dest.isConstant() ? 1 : 0);
                     out.put(dest.isConstant() ? (int) dest.getOffset() :
-                        indices.getOrDefault(initialView.getOverlayAddress(dest.getAddress()), -1));
+                        indices.getOrDefault(ins.getAddress().getAddressSpace().getOverlayAddress(dest.getAddress()),
+                            -1));
                     if (type == PcodeOp.CBRANCH) {
                         input(out, op.getInput(1));
                         if (resume != null) {

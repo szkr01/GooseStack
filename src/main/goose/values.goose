@@ -24,14 +24,16 @@ fn hash(key: RamPage) -> u64 { return hash(key.offset) ^ hash(key.space); }
 struct RamSpace { unit: u64, mask: u64, kind: i32, low: u64, high: u64 }
 struct MappedRegister { offset: u64, space: i32, size: i32 }
 fn hash(key: MappedRegister) -> u64 { return hash(key.offset) ^ hash(key.space) ^ hash(key.size); }
+struct CallAddress { offset: u64, view: i32 }
+fn hash(key: CallAddress) -> u64 { return hash(key.offset) ^ hash(key.view); }
 struct Memory {
     big: bool, epoch: i32, saving: bool, next_symbol: i32,
     cells: dictionary<i64, Cell>&, trail: Change[>..<]&, temporary: Change[>..<]&,
-    callees: dictionary<u64, i64>&,
+    callees: dictionary<CallAddress, i64>&,
     pages: dictionary<RamPage, i64>&, page_addresses: const RamPage[:],
     addressing: dictionary<i32, RamSpace>&, mapped_registers: dictionary<MappedRegister, i32>&,
     ram_initial: dictionary<i64, Value>&, ram_bytes: dictionary<i64, u8>&,
-    missing_ram: bool = false, track_temporary: bool = false
+    missing_ram: bool = false, track_temporary: bool = false, view: i32 = 0
 }
 
 fn number(x: u64) -> Value { Value { x, NUMBER } }
@@ -123,14 +125,20 @@ fn fixed_span(mem: Memory&, id: i32) -> Span {
     return ram_span(mem, page, mem.page_addresses[(page - 0x200000) >> 12], offset, width(id));
 }
 
+// Stock shares transient Varnode writes but reads original bytes through
+// the instruction's overlay. Compact RAM/probe keys use less than 48 bits.
+fn seed_key(mem: Memory&, loc: i64) -> i64 {
+    return loc + ((mem.view as i64) << 48);
+}
+
 fn ram_initialize(mem: Memory&, id: i32, v: Value) {
     let span = fixed_span(mem, id);
     let size = width(id);
-    mem.ram_initial.insert((span.base << 8) + size, v);
+    mem.ram_initial.insert(seed_key(mem, (span.base << 8) + size), v);
     if v.kind != NUMBER { return; }
     for i in size {
         let pos = if mem.big { size - i - 1 } else { i };
-        mem.ram_bytes.insert(byte_key(span, i), (v.bits >> (8 * (pos & 7))) as! u8);
+        mem.ram_bytes.insert(seed_key(mem, byte_key(span, i)), (v.bits >> (8 * (pos & 7))) as! u8);
     }
 }
 
@@ -153,7 +161,7 @@ fn ram_load(mem: Memory&, span: Span, size: i32, check_missing: bool) -> Value {
         }
         if intact { return Value { .. }; }
     }
-    let initial = mem.ram_initial.get((base << 8) + size);
+    let initial = mem.ram_initial.get(seed_key(mem, (base << 8) + size));
     if initial { return initial; }
     if size != 1 && size != 2 && size != 4 && size != 8 { return Value { .. }; }
 
@@ -161,7 +169,7 @@ fn ram_load(mem: Memory&, span: Span, size: i32, check_missing: bool) -> Value {
     // but an all-zero value fetched from the image is never a known constant.
     var bits: u64 = 0;
     for i in size {
-        let byte = mem.ram_bytes.get(byte_key(span, i));
+        let byte = mem.ram_bytes.get(seed_key(mem, byte_key(span, i)));
         if !byte {
             if check_missing { mem.missing_ram = true; }
             return Value { .. };

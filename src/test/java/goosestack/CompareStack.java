@@ -178,6 +178,7 @@ public final class CompareStack {
                 "4e800020"
             });
             overlayComparison(workers);
+            crossSpaceInlineComparison(workers);
             mappedRegisterComparison(workers);
         }
         else {
@@ -624,6 +625,51 @@ public final class CompareStack {
                 }
             }
             System.out.println("PASS detached delay operand and both function owners");
+        }
+        finally {
+            builder.dispose();
+        }
+    }
+
+    private static void crossSpaceInlineComparison(int workers) throws Exception {
+        var builder = new ProgramBuilder("StackInlineOverlay", ProgramBuilder._X64, "windows", null);
+        try {
+            Program p = builder.getProgram();
+            var flat = p.getAddressFactory().getDefaultAddressSpace();
+            builder.createMemory("base", "1000", 0x2000);
+            int setup = p.startTransaction("inline across memory views");
+            Address caller;
+            try {
+                var overlay = p.getMemory().createInitializedBlock("inline_shadow", flat.getAddress(0x1000),
+                    0x100, (byte) 0, MONITOR, true);
+                caller = overlay.getStart();
+                Address callee = flat.getAddress(0x2000);
+                byte[] root = HexFormat.of().parseHex(
+                    "4883ec2048c7c1801000008b014889e24801c28b7af0e8e50f00004883c420c3");
+                byte[] inlined = HexFormat.of().parseHex("8b0983e1034889e24801ca8b42f0c3");
+                p.getMemory().setBytes(caller, root);
+                p.getMemory().setBytes(callee, inlined);
+                p.getMemory().setBytes(caller.add(0x80), new byte[]{1, 0, 0, 0});
+                p.getMemory().setBytes(flat.getAddress(0x1080), new byte[]{2, 0, 0, 0});
+                overlay.setWrite(false);
+                p.getMemory().getBlock(callee).setWrite(false);
+                var rootBody = new AddressSet(caller, caller.add(root.length - 1));
+                var inlineBody = new AddressSet(callee, callee.add(inlined.length - 1));
+                for (var body : List.of(rootBody, inlineBody)) {
+                    var disassemble = new DisassembleCommand(body, body, true);
+                    disassemble.enableCodeAnalysis(false);
+                    require(disassemble.applyTo(p), "cross-space inline disassembly failed");
+                }
+                var functions = p.getFunctionManager();
+                functions.createFunction("overlay_caller", caller, rootBody, SourceType.ANALYSIS);
+                functions.createFunction("base_inline", callee, inlineBody, SourceType.ANALYSIS).setInline(true);
+            }
+            finally {
+                p.endTransaction(setup, true);
+            }
+            depths(p, workers);
+            injectedReference(p, workers, caller, "R 00002000 0000200b 1 -54 ");
+            System.out.println("PASS inline calls across memory views");
         }
         finally {
             builder.dispose();
