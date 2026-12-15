@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Select context-independent return injections by the resolved indirect call's calling convention.
+
 ## [0.1.0-beta.2] - 2026-12-15
 
 ### Added

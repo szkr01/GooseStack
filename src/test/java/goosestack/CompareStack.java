@@ -112,7 +112,10 @@ public final class CompareStack {
                 // Stock still treats a reconstructed byte as unsigned in a signed comparison.
                 "4883ec40c644241080807c2410007807488d4c2418eb05488d4c24288b014883c440c3",
                 // A regular recursive call still applies its ABI rather than entering an inline scope.
-                "85c974104883ec28ffc9e8f1ffffff4883c428c38b442408c3"
+                "85c974104883ec28ffc9e8f1ffffff4883c428c38b442408c3",
+                // These call targets gain different upon-return payloads in injectionComparison.
+                "4883ec20b800110000ffd08b5424084883c420c3",
+                "4883ec20b8001000000500020000ffd08b5424084883c420c3"
             });
             fixtures(ProgramBuilder._X86, "windows", workers, new String[] {
                 "5589e583ec108b45088945fc8b45fcc9c3",
@@ -406,6 +409,17 @@ public final class CompareStack {
                   </pcode>
                 </callotherfixup>
                 """, MONITOR);
+            for (int shift : new int[]{8, 16}) {
+                String name = "goose_test_return" + shift;
+                extension.addReplaceCompilerSpecExtension("""
+                    <prototype name="%s" extrapop="8" stackshift="8">
+                      <input/><output/>
+                      <pcode inject="uponreturn"><body>RSP = RSP + %d;</body></pcode>
+                    </prototype>
+                    """.formatted(name, shift), MONITOR);
+                p.getFunctionManager().getFunctionAt(space.getAddress(0x1000 + shift * 0x20))
+                    .setCallingConvention(name);
+            }
             p.getFunctionManager().getFunctionAt(space.getAddress(0x1700)).setCallFixup("goose_test_branches");
             var imported = p.getExternalManager().addExtFunction("example.dll", "sampleFixup", null,
                 SourceType.IMPORTED);
@@ -417,7 +431,7 @@ public final class CompareStack {
             p.endTransaction(setup, true);
         }
         depths(p, workers);
-        for (long entry : List.of(0x1600L, 0x3200L, 0x3500L, 0x3600L, 0x3900L, 0x3a00L)) {
+        for (long entry : List.of(0x1600L, 0x3200L, 0x3500L, 0x3600L, 0x3900L, 0x3a00L, 0x3e00L, 0x3f00L)) {
             var selection = new AddressSet(space.getAddress(entry));
             for (int flags = 0; flags < 4; flags++) {
                 List<String> expected = null;
@@ -434,7 +448,9 @@ public final class CompareStack {
                                 case 0x3500 -> "R 00003500 0000350b 1 -8 ";
                                 case 0x3600 -> "R 00003600 00003606 1 -16 ";
                                 case 0x3900 -> "R 00003900 0000390b 0 -16 ";
-                                default -> "R 00003a00 00003a0a 0 -16 ";
+                                case 0x3a00 -> "R 00003a00 00003a0a 0 -16 ";
+                                case 0x3e00 -> "R 00003e00 00003e0b 1 -16 ";
+                                default -> "R 00003f00 00003f10 1 -8 ";
                             };
                             require(actual.stream().anyMatch(s -> s.startsWith(expectedRef)),
                                 "Stock did not apply the expected compiler injection: " + expectedRef
@@ -453,7 +469,7 @@ public final class CompareStack {
                 }
             }
         }
-        System.out.println("PASS branched call fixup and compiler userop injection");
+        System.out.println("PASS branched call fixup, compiler userop and per-convention return injection");
     }
 
     private static void overlayComparison(int workers) throws Exception {

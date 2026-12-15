@@ -53,8 +53,10 @@ final class Snapshot {
     private final Map<Integer, Varnode> memoryInputs = new LinkedHashMap<>();
     private final Set<Long> pointers = new LinkedHashSet<>();
     private final List<Function> inlineFunctions;
+    private final List<Address> distinctReturnTargets = new ArrayList<>();
     private final Map<Address, Integer> inlineEntries = new HashMap<>();
     private boolean loadsPointers;
+    private boolean hasIndirectCalls;
     private boolean inGuardedInstruction;
     private Set<Integer> inheritedOffsets;
 
@@ -73,7 +75,12 @@ final class Snapshot {
             | (traceDepths ? 16 : 0);
         context = program.getProgramContext().getRegistersWithValues();
         inlineFunctions = new ArrayList<>();
+        int defaultReturnId = injection.indirectReturnId(defaultModel);
         for (Function f : program.getFunctionManager().getFunctions(true)) {
+            if (injection.hasReturnInjections() &&
+                injection.indirectReturnId(f.getCallingConvention()) != defaultReturnId) {
+                distinctReturnTargets.add(f.getEntryPoint());
+            }
             if (f.isInline()) {
                 inlineFunctions.add(f);
             }
@@ -295,6 +302,7 @@ final class Snapshot {
         memoryInputs.clear();
         pointers.clear();
         loadsPointers = false;
+        hasIndirectCalls = false;
         inGuardedInstruction = false;
         inheritedOffsets = null;
         if (sp == null || sp.getBitLength() > 64 || defaultModel == null ||
@@ -488,6 +496,18 @@ final class Snapshot {
                 pointers.add(address.getOffset());
             }
         }
+        if (hasIndirectCalls) {
+            // A computed address need not appear as a literal or a listing
+            // reference. Include conventions whose return payload differs.
+            if (distinctReturnTargets.size() > 8192) {
+                throw new Unsupported("indirect return target limit");
+            }
+            for (Address target : distinctReturnTargets) {
+                if (target.getAddressSpace().equals(initialView)) {
+                    pointers.add(target.getAddressableWordOffset());
+                }
+            }
+        }
         for (long value : pointers) {
             Address addr = f.getEntryPoint().getNewTruncatedAddress(value, true);
             if (!program.getMemory().contains(addr)) {
@@ -604,9 +624,10 @@ final class Snapshot {
             Integer returnEnd = expanded.returnEnds().get(op);
             var guard = expanded.guards().get(op);
             var computed = expanded.computed().get(op);
+            var returnSites = expanded.returnSites().get(op);
             out.put(type | (injected ? 128 : 0) | (resume != null ? 256 : 0) |
                 (returnEnd != null ? 512 : 0) | (guard != null ? 1024 : 0) | (computed != null ? 2048 : 0) |
-                (expanded.commits().contains(op) ? 4096 : 0));
+                (expanded.commits().contains(op) ? 4096 : 0) | (returnSites != null ? 8192 : 0));
             if (guard != null) {
                 out.put(storage(op.getOutput()));
                 out.put(guard.end());
@@ -650,6 +671,13 @@ final class Snapshot {
                             out.put(target.isExternalAddress() ? 1 : 0);
                             out.wide(target.getAddressableWordOffset());
                             out.put(alternative.start());
+                        }
+                    }
+                    if (returnSites != null) {
+                        out.put(returnSites.size());
+                        for (var site : returnSites) {
+                            out.put(site.id());
+                            out.put(site.start());
                         }
                     }
                     if (returnEnd != null) {
@@ -724,6 +752,7 @@ final class Snapshot {
         Address dest = op.getOpcode() == PcodeOp.CALL ? op.getInput(0).getAddress() : null;
         Function target = dest == null ? null : program.getFunctionManager().getFunctionAt(dest);
         if (dest == null) {
+            hasIndirectCalls = true;
             input(out, op.getInput(0));
         }
         Integer override = CallDepthChangeInfo.getStackDepthChange(program, ins.getMinAddress());
@@ -745,12 +774,9 @@ final class Snapshot {
         if (model == null) {
             model = defaultModel;
         }
-        if (!resolvedSite && injection.returnPayload(model) != null && !injection.handlesIndirectReturn(model)) {
-            throw new Unsupported("target-dependent call mechanism injection");
-        }
         out.put(model.getStackshift());
         out.put((model.getExtrapop() == PrototypeModel.UNKNOWN_EXTRAPOP ? 0 : 1) |
-            (injection.usesIndirectReturn(model) ? 4 : 0));
+            (injection.indirectReturnId(model) << 2));
         out.put(target != null && target.isStackPurgeSizeValid() ? target.getStackPurgeSize() :
             Function.UNKNOWN_STACK_DEPTH_CHANGE);
         int at = out.size();

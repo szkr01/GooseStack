@@ -22,7 +22,7 @@ fn fork(pending: Flow[>..<]&, saved: Change[>..<]&, mem: Memory&, source: i32, p
     mem.saving = true;
 }
 
-struct CallResult { inline_entry: i32 = -1, inject_return: bool = false }
+struct CallResult { inline_entry: i32 = -1, return_id: i32 = 0 }
 
 fn computed_fixup(mem: Memory&, words: const i32[:], op: Op) -> i32 {
     if op.dispatch < 0 { return -1; }
@@ -46,6 +46,18 @@ fn computed_fixup(mem: Memory&, words: const i32[:], op: Op) -> i32 {
     return -1;
 }
 
+fn computed_return(words: const i32[:], at: i64, id: i32) -> i32 {
+    if at < 0 || id <= 0 { return -1; }
+    var sites = Reader { words, at };
+    let count = sites.word();
+    for i in count {
+        let candidate = sites.word();
+        let start = sites.word();
+        if candidate == id { return start; }
+    }
+    return -1;
+}
+
 fn call(mem: Memory&, sp: i32, words: const i32[:], op: Op) -> CallResult {
     let callee = read(mem, op.a);
     var at = op.data + 2;
@@ -56,7 +68,7 @@ fn call(mem: Memory&, sp: i32, words: const i32[:], op: Op) -> CallResult {
     }
     let data = words[at..];
     if data[1] == 2 { return CallResult { data[0], .. }; }
-    let result = CallResult { inject_return: (data[1] & 4) != 0, .. };
+    let result = CallResult { return_id: data[1] >> 2, .. };
     let shift = data[0];
     let fixed = (data[1] & 1) != 0;
     let purge = data[2];
@@ -292,7 +304,9 @@ fn walk(words: const i32[:], code: Instruction[:], ops: Op[:], entry: i32, sp: i
                     }
                     let effect = call(mem, sp, words, op);
                     let target = effect.inline_entry;
-                    if !effect.inject_return && op.dest >= 0 { at = ins.first + op.dest; }
+                    let upon_return = computed_return(words, op.return_dispatch, effect.return_id);
+                    if upon_return >= 0 { at = ins.first + upon_return; }
+                    else if effect.return_id == 0 && op.dest >= 0 { at = ins.first + op.dest; }
                     if target >= 0 {
                         if scope.depth >= 64 {
                             budget.inline_limit = true;

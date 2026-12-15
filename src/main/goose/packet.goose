@@ -5,7 +5,8 @@ import values;
 struct Reader { words: const i32[:], at: i64 }
 struct Op {
     code: i32, dest: i32, a: Input, b: Input, data: i64,
-    raw_fall: i32 = -1, raw_taken: i32 = -1, guard_count: i32 = 0, dispatch: i64 = -1, commit: bool = false
+    raw_fall: i32 = -1, raw_taken: i32 = -1, guard_count: i32 = 0, dispatch: i64 = -1,
+    return_dispatch: i64 = -1, commit: bool = false
 }
 struct Instruction {
     first: i64, end: i64, next: i32, flags: i32, lea: i32,
@@ -96,6 +97,11 @@ fn instructions(r: Reader&, n: i32, flags: i32, code: Instruction[>..]&, ops: Op
                         op.dispatch = r.at;
                         let choices = r.word();
                         r.at += choices * 4;
+                    }
+                    if (tag & 8192) != 0 {
+                        op.return_dispatch = r.at;
+                        let choices = r.word();
+                        r.at += choices * 2;
                     }
                     op.dest = if (tag & 512) != 0 { r.word() } else { -1 };
                     if kind == 8 { op.a = r.input(); }
