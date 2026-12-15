@@ -5,11 +5,13 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.*;
 
+import ghidra.program.model.address.Address;
 import ghidra.program.model.data.DataType;
 import ghidra.program.model.data.Undefined;
 import ghidra.program.model.lang.PrototypeModel;
 import ghidra.program.model.listing.*;
 import ghidra.program.model.listing.Function.FunctionUpdateType;
+import ghidra.program.model.pcode.PcodeOp;
 import ghidra.program.model.symbol.*;
 import ghidra.program.util.VariableStorageConflicts;
 import ghidra.util.Msg;
@@ -22,7 +24,9 @@ final class WriteBack {
     record Ref(Instruction instruction, int operand, int offset) {}
     record Slot(int offset, DataType type, boolean parameter) {}
     record Probe(int space, long address, int width) {}
-    record Result(List<Ref> refs, List<Slot> slots, int[] depths, int status, List<Probe> probes) {
+    record DynamicProbe(Address address, int ordinal, int kind, int model, List<Long> values) {}
+    record Result(List<Ref> refs, List<Slot> slots, int[] depths, int status,
+            List<Probe> probes, List<DynamicProbe> dynamic) {
         boolean unsupported() {
             return status != 0;
         }
@@ -31,6 +35,7 @@ final class WriteBack {
             return switch (status) {
                 case 2 -> "unmapped RAM input";
                 case 3 -> "inline nesting limit";
+                case 4 -> "unresolved runtime injection";
                 default -> "native limit";
             };
         }
@@ -51,9 +56,9 @@ final class WriteBack {
             if (id < 0 || id >= jobs.size() || decoded[id] != null ||
                 n < 0 || m < 0 || d < 0 || (status == 0 && d != ((jobs.get(id).flags() & 16) == 0
                     ? 0 : jobs.get(id).instructions().size())) ||
-                n * (status == 2 ? 16L : 12L) + m * 16L + d * 4L > data.remaining() ||
-                (status != 0 && ((status < 1 || status > 3) || m != 0 || d != 0 ||
-                    (status == 2 ? n < 1 || n > MAX_PROBES_PER_REPLY : n != 0)))) {
+                n * (status == 2 ? 16L : status == 4 ? 28L : 12L) + m * 16L + d * 4L > data.remaining() ||
+                (status != 0 && ((status < 1 || status > 4) || m != 0 || d != 0 ||
+                    (status == 2 || status == 4 ? n < 1 || n > MAX_PROBES_PER_REPLY : n != 0)))) {
                 throw new IOException("Invalid function result");
             }
             if (status == 2) {
@@ -71,7 +76,31 @@ final class WriteBack {
                         throw new IOException("Invalid RAM input request");
                     }
                 }
-                decoded[id] = new Result(List.of(), List.of(), new int[0], status, List.copyOf(probes));
+                decoded[id] = new Result(List.of(), List.of(), new int[0], status, List.copyOf(probes), List.of());
+                continue;
+            }
+            if (status == 4) {
+                var code = jobs.get(id).instructions();
+                var probes = new LinkedHashSet<DynamicProbe>();
+                for (int i = 0; i < n; i++) {
+                    if (data.remaining() < 20) {
+                        throw new IOException("Truncated runtime injection request");
+                    }
+                    int pc = data.getInt(), ordinal = data.getInt(), kind = data.getInt();
+                    int model = data.getInt(), countValues = data.getInt();
+                    if (pc < 0 || pc >= code.size() || ordinal < 0 || kind < 0 || kind > 1 ||
+                        model < 1 || model > 4096 || countValues != 1 || data.remaining() < countValues * 8) {
+                        throw new IOException("Invalid runtime injection request");
+                    }
+                    Instruction instruction = code.get(pc);
+                    PcodeOp[] pcode = instruction.getPcode(true);
+                    if (ordinal >= pcode.length || pcode[ordinal].getOpcode() != PcodeOp.CALLIND ||
+                        !probes.add(new DynamicProbe(instruction.getMinAddress(), ordinal, kind,
+                            model, List.of(data.getLong())))) {
+                        throw new IOException("Invalid runtime injection site");
+                    }
+                }
+                decoded[id] = new Result(List.of(), List.of(), new int[0], status, List.of(), List.copyOf(probes));
                 continue;
             }
             Snapshot.Job job = jobs.get(id);
@@ -120,7 +149,7 @@ final class WriteBack {
             for (int i = 0; i < d; i++) {
                 depths[i] = data.getInt();
             }
-            decoded[id] = new Result(refs, slots, depths, status, List.of());
+            decoded[id] = new Result(refs, slots, depths, status, List.of(), List.of());
         }
         if (data.hasRemaining()) {
             throw new IOException("Trailing GooseStack data");

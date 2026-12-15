@@ -12,12 +12,35 @@ final class Injection {
     record InstructionCode(PcodeOp[] ops, Set<PcodeOp> inserted, Map<PcodeOp, Resume> resumes,
         Map<PcodeOp, Integer> returnEnds, Map<PcodeOp, Guard> guards,
         Map<PcodeOp, List<ComputedFixup>> computed, Map<PcodeOp, List<ReturnSite>> returnSites,
-        Set<PcodeOp> commits) {}
+        Map<PcodeOp, DynamicSite> dynamic, Set<PcodeOp> commits) {}
     record ComputedFixup(Address target, int start) {}
     record ReturnSite(int id, int start) {}
+    record DynamicChoice(int kind, int model, int start, List<Long> values) {}
+    record DynamicSite(int ordinal, List<Integer> models, List<Varnode> arguments,
+        List<DynamicChoice> choices) {}
     record Guard(List<Varnode> arguments, int end, Varnode symbolicFallback) {}
     record Resume(int fallthrough, int taken) {}
     private record Branch(int output, int target, PcodeOp op) {}
+
+    private static final class Expansion {
+        final List<PcodeOp> output;
+        final Set<PcodeOp> inserted = Collections.newSetFromMap(new IdentityHashMap<>());
+        final Map<PcodeOp, Resume> rawResumes = new IdentityHashMap<>();
+        final Map<PcodeOp, Integer> returnEnds = new IdentityHashMap<>();
+        final Map<PcodeOp, Guard> guards = new IdentityHashMap<>();
+        final Map<PcodeOp, List<ComputedFixup>> computed = new IdentityHashMap<>();
+        final Map<PcodeOp, List<ReturnSite>> returnSites = new IdentityHashMap<>();
+        final Map<PcodeOp, DynamicSite> dynamic = new IdentityHashMap<>();
+        final Set<PcodeOp> commits = Collections.newSetFromMap(new IdentityHashMap<>());
+        final List<WriteBack.DynamicProbe> learned;
+        final Set<Address> activeFixups = new HashSet<>();
+        int scratchAt = SCRATCH_BASE;
+
+        Expansion(int size, List<WriteBack.DynamicProbe> learned) {
+            output = new ArrayList<>(size);
+            this.learned = learned;
+        }
+    }
 
     static final int SCRATCH_BASE = 0x3f0000;
     private final AddressSpace scratch = new GenericAddressSpace("GooseUserOp", 32,
@@ -71,7 +94,7 @@ final class Injection {
         }
     }
 
-    InstructionCode expand(Instruction ins, PcodeOp[] original) {
+    InstructionCode expand(Instruction ins, PcodeOp[] original, List<WriteBack.DynamicProbe> learned) {
         // Common path: no P-code replacement means no lists or metadata to maintain.
         boolean needs = false;
         for (PcodeOp op : original) {
@@ -85,34 +108,25 @@ final class Injection {
         }
         if (!needs) {
             return new InstructionCode(original, Set.of(), Map.of(), Map.of(), Map.of(), Map.of(),
-                Map.of(), Set.of());
+                Map.of(), Map.of(), Set.of());
         }
-        var output = new ArrayList<PcodeOp>(original.length);
-        Set<PcodeOp> inserted = Collections.newSetFromMap(new IdentityHashMap<>());
-        Map<PcodeOp, Resume> rawResumes = new IdentityHashMap<>();
-        Map<PcodeOp, Integer> returnEnds = new IdentityHashMap<>();
-        Map<PcodeOp, Guard> guards = new IdentityHashMap<>();
-        Map<PcodeOp, List<ComputedFixup>> computed = new IdentityHashMap<>();
-        Map<PcodeOp, List<ReturnSite>> returnSites = new IdentityHashMap<>();
-        Set<PcodeOp> commits = Collections.newSetFromMap(new IdentityHashMap<>());
-        int[] positions = emit(ins, original, output, inserted, rawResumes, returnEnds,
-            guards, computed, returnSites, commits, new int[] { SCRATCH_BASE }, new HashSet<>(), 0);
+        Expansion expansion = new Expansion(original.length, learned);
+        int[] positions = emit(ins, original, expansion, 0);
         Map<PcodeOp, Resume> resumes = new IdentityHashMap<>();
-        for (var entry : rawResumes.entrySet()) {
+        for (var entry : expansion.rawResumes.entrySet()) {
             var raw = entry.getValue();
             resumes.put(entry.getKey(), new Resume(
                 raw.fallthrough() < 0 ? -1 : positions[Math.min(raw.fallthrough(), original.length)],
                 raw.taken() < 0 ? -1 : positions[Math.min(raw.taken(), original.length)]));
         }
-        return new InstructionCode(output.toArray(PcodeOp[]::new), inserted, resumes, returnEnds, guards, computed,
-            returnSites, commits);
+        return new InstructionCode(expansion.output.toArray(PcodeOp[]::new), expansion.inserted, resumes,
+            expansion.returnEnds, expansion.guards, expansion.computed, expansion.returnSites,
+            expansion.dynamic, expansion.commits);
     }
 
-    private int[] emit(Instruction ins, PcodeOp[] chunk, List<PcodeOp> output, Set<PcodeOp> inserted,
-            Map<PcodeOp, Resume> resumes, Map<PcodeOp, Integer> returnEnds,
-            Map<PcodeOp, Guard> guards, Map<PcodeOp, List<ComputedFixup>> computed,
-            Map<PcodeOp, List<ReturnSite>> returnSites, Set<PcodeOp> commits,
-            int[] scratchAt, Set<Address> activeFixups, int depth) {
+    private int[] emit(Instruction ins, PcodeOp[] chunk, Expansion expansion, int depth) {
+        var output = expansion.output;
+        var resumes = expansion.rawResumes;
         if (depth > 32 || output.size() > 16384) {
             throw new Snapshot.Unsupported("injection expansion limit");
         }
@@ -126,22 +140,21 @@ final class Injection {
                 case PcodeOp.CALL -> {
                     Address dest = op.getInput(0).getAddress();
                     Function target = program.getFunctionManager().getFunctionAt(dest);
-                    if (target != null && target.getCallFixup() != null && activeFixups.add(dest)) {
+                    if (target != null && target.getCallFixup() != null && expansion.activeFixups.add(dest)) {
                         InjectPayload fixup = library.getPayload(InjectPayload.CALLFIXUP_TYPE, target.getCallFixup());
                         PcodeOp[] replacement = materialize(fixup, ins, target.getEntryPoint(), null, List.of());
                         if (replacement != null && replacement.length != 0) {
                             if (dest.isMemoryAddress()) {
                                 var commit = new PcodeOp(op.getSeqnum(), PcodeOp.UNIMPLEMENTED, new Varnode[0], null);
                                 output.add(commit);
-                                commits.add(commit);
+                                expansion.commits.add(commit);
                             }
-                            emit(ins, replacement, output, inserted, resumes, returnEnds, guards, computed, returnSites,
-                                commits, scratchAt, activeFixups, depth + 1);
+                            emit(ins, replacement, expansion, depth + 1);
                             stockOrigin = index + 1 - replacement.length;
-                            activeFixups.remove(dest);
+                            expansion.activeFixups.remove(dest);
                             continue;
                         }
-                        activeFixups.remove(dest);
+                        expansion.activeFixups.remove(dest);
                     }
                     output.add(op);
                     if (target == null || !target.isInline()) {
@@ -149,81 +162,82 @@ final class Injection {
                         InjectPayload payload = returnPayload(model == null ? defaultModel : model);
                         PcodeOp[] replacement = materialize(payload, ins, dest, null, List.of());
                         if (replacement != null && replacement.length != 0) {
-                            emit(ins, replacement, output, inserted, resumes, returnEnds, guards, computed, returnSites,
-                                commits, scratchAt, activeFixups, depth + 1);
+                            emit(ins, replacement, expansion, depth + 1);
                             stockOrigin = index + 1 - replacement.length;
                         }
                     }
                 }
                 case PcodeOp.CALLIND -> {
                     output.add(op);
-                    if (sharedIndirectReturn) {
-                        // Most specs have no return payload or a common context-free one.
-                        PcodeOp[] replacement = materialize(defaultReturn, ins, null, null, List.of());
-                        if (replacement == null) {
-                            throw new Snapshot.Unsupported("target-dependent call mechanism injection");
-                        }
-                        if (replacement.length != 0) {
-                            emit(ins, replacement, output, inserted, resumes, returnEnds, guards, computed, returnSites,
-                                commits, scratchAt, activeFixups, depth + 1);
-                            stockOrigin = index + 1 - replacement.length;
-                            returnEnds.put(op, output.size());
-                        }
+                    PcodeOp[] shared = sharedIndirectReturn
+                        ? materialize(defaultReturn, ins, null, null, List.of()) : null;
+                    if (shared != null && shared.length != 0) {
+                        emit(ins, shared, expansion, depth + 1);
+                        stockOrigin = index + 1 - shared.length;
+                        expansion.returnEnds.put(op, output.size());
                     }
                     List<ComputedFixup> alternatives = new ArrayList<>();
                     List<Integer> exits = new ArrayList<>();
-                    if (!sharedIndirectReturn && !returnVariants.isEmpty()) {
+                    if (shared == null && !returnVariants.isEmpty()) {
                         List<ReturnSite> sites = new ArrayList<>();
+                        List<Integer> dynamicModels = new ArrayList<>();
+                        List<DynamicChoice> resolved = new ArrayList<>();
                         for (int i = 0; i < returnVariants.size(); i++) {
+                            int model = i + 1;
                             InjectPayload payload = returnVariants.get(i);
-                            PcodeOp[] replacement = payload.getClass() == InjectPayloadSleigh.class
-                                ? materialize(payload, ins, null, null, List.of()) : null;
-                            if (replacement == null) {
-                                throw new Snapshot.Unsupported("target-dependent call mechanism injection");
+                            PcodeOp[] replacement = sharedIndirectReturn ? null
+                                : materialize(payload, ins, null, null, List.of());
+                            if (replacement == null || payload.getClass() != InjectPayloadSleigh.class) {
+                                if (depth != 0) {
+                                    throw new Snapshot.Unsupported("nested runtime call mechanism injection");
+                                }
+                                dynamicModels.add(model);
+                                for (var probe : expansion.learned) {
+                                    if (probe.ordinal() != index || probe.model() != model) {
+                                        continue;
+                                    }
+                                    Address dest = returnTarget(ins, probe);
+                                    PcodeOp[] body = materialize(payload, ins, dest, null, List.of());
+                                    int target = -1;
+                                    if (body != null && body.length != 0) {
+                                        checkSuffix(chunk, index, "conditional suffix after computed call mechanism");
+                                        target = appendAlternative(ins, op, body, expansion, exits, depth);
+                                    }
+                                    resolved.add(new DynamicChoice(probe.kind(), model, target, probe.values()));
+                                }
                             }
-                            if (replacement.length == 0) {
-                                continue;
+                            if (replacement != null && replacement.length != 0) {
+                                checkSuffix(chunk, index, "conditional suffix after computed call mechanism");
+                                int target = appendAlternative(ins, op, replacement, expansion, exits, depth);
+                                sites.add(new ReturnSite(model, target));
                             }
-                            checkSuffix(chunk, index, "conditional suffix after computed call mechanism");
-                            if (exits.isEmpty()) {
-                                exits.add(output.size());
-                                output.add(op);
-                            }
-                            sites.add(new ReturnSite(i + 1, output.size()));
-                            emit(ins, replacement, output, inserted, resumes, returnEnds, guards, computed, returnSites,
-                                commits, scratchAt, activeFixups, depth + 1);
-                            exits.add(output.size());
-                            output.add(op);
                         }
                         if (!sites.isEmpty()) {
-                            returnSites.put(op, List.copyOf(sites));
+                            expansion.returnSites.put(op, List.copyOf(sites));
+                        }
+                        if (!dynamicModels.isEmpty()) {
+                            expansion.dynamic.put(op, new DynamicSite(index, List.copyOf(dynamicModels), List.of(),
+                                List.copyOf(resolved)));
                         }
                     }
                     for (Function f : fixups) {
                         Address target = f.getEntryPoint();
                         if ((!target.isExternalAddress() &&
                             !target.getAddressSpace().equals(ins.getAddress().getAddressSpace())) ||
-                            !activeFixups.add(target)) {
+                            !expansion.activeFixups.add(target)) {
                             continue;
                         }
                         InjectPayload fixup = library.getPayload(InjectPayload.CALLFIXUP_TYPE, f.getCallFixup());
                         PcodeOp[] alternate = materialize(fixup, ins, target, null, List.of());
                         if (alternate != null && alternate.length != 0) {
                             checkSuffix(chunk, index, "conditional suffix after computed call fixup");
-                            if (exits.isEmpty()) {
-                                exits.add(output.size());
-                                output.add(op); // Filled with a local jump after laying out the alternatives.
-                            }
-                            alternatives.add(new ComputedFixup(target, output.size()));
-                            emit(ins, alternate, output, inserted, resumes, returnEnds, guards, computed, returnSites,
-                                commits, scratchAt, activeFixups, depth + 1);
-                            exits.add(output.size());
-                            output.add(op);
+                            int entry = appendAlternative(ins, op, alternate, expansion, exits, depth);
+                            alternatives.add(new ComputedFixup(target, entry));
                         }
-                        activeFixups.remove(target);
+                        expansion.activeFixups.remove(target);
                     }
                     if (!alternatives.isEmpty()) {
-                        computed.put(op, List.copyOf(alternatives));
+                        expansion.computed.put(op, List.copyOf(alternatives));
                     }
                     if (!exits.isEmpty()) {
                         var constant = program.getAddressFactory().getConstantSpace();
@@ -250,11 +264,11 @@ final class Injection {
                         }
                         else {
                             if ((!segment && payload.getClass() != InjectPayloadCallother.class) ||
-                                value.getSize() < 1 || value.getSize() > 255 || scratchAt[0] >= 0x400000) {
+                                value.getSize() < 1 || value.getSize() > 255 || expansion.scratchAt >= 0x400000) {
                                 throw new Snapshot.Unsupported("dynamic compiler userop");
                             }
-                            Varnode temporary = new Varnode(scratch.getAddress(scratchAt[0]), value.getSize());
-                            scratchAt[0] += 256;
+                            Varnode temporary = new Varnode(scratch.getAddress(expansion.scratchAt), value.getSize());
+                            expansion.scratchAt += 256;
                             copies.add(new PcodeOp(op.getSeqnum(), PcodeOp.COPY, new Varnode[]{value}, temporary));
                             arguments.add(temporary);
                             dynamic.add(value);
@@ -272,13 +286,12 @@ final class Injection {
                         output.add(op);
                         output.addAll(copies);
                     }
-                    emit(ins, replacement, output, inserted, resumes, returnEnds, guards, computed, returnSites, commits,
-                        scratchAt, activeFixups, depth + 1);
+                    emit(ins, replacement, expansion, depth + 1);
                     stockOrigin = index + 1 - replacement.length;
                     if (!dynamic.isEmpty()) {
                         Varnode symbolicFallback = segment && op.getNumInputs() == 3 &&
                             program.getRegister(op.getInput(1)) != null ? op.getInput(2) : null;
-                        guards.put(op, new Guard(List.copyOf(dynamic), output.size(), symbolicFallback));
+                        expansion.guards.put(op, new Guard(List.copyOf(dynamic), output.size(), symbolicFallback));
                     }
                 }
                 case PcodeOp.BRANCH, PcodeOp.CBRANCH -> {
@@ -300,7 +313,7 @@ final class Injection {
                 default -> {
                     output.add(op);
                     if (depth != 0 && (op.getOpcode() == PcodeOp.LOAD || op.getOpcode() == PcodeOp.STORE)) {
-                        inserted.add(op);
+                        expansion.inserted.add(op);
                     }
                 }
             }
@@ -320,6 +333,40 @@ final class Injection {
             }
         }
         return positions;
+    }
+
+    private int appendAlternative(Instruction ins, PcodeOp original, PcodeOp[] body,
+            Expansion expansion, List<Integer> exits, int depth) {
+        var output = expansion.output;
+        if (exits.isEmpty()) {
+            exits.add(output.size());
+            output.add(original); // The original fallthrough skips every alternative.
+        }
+        int start = output.size();
+        emit(ins, body, expansion, depth + 1);
+        exits.add(output.size());
+        output.add(original);
+        return start;
+    }
+
+    private Address returnTarget(Instruction instruction, WriteBack.DynamicProbe probe) {
+        long offset = probe.values().getFirst();
+        Address target = probe.kind() == 1 ? AddressSpace.EXTERNAL_SPACE.getAddress(offset)
+            : instruction.getMinAddress().getNewTruncatedAddress(offset, true);
+        var functions = program.getFunctionManager();
+        Function f = functions.getFunctionAt(target);
+        if (f == null && target.isMemoryAddress()) {
+            var references = instruction.getReferencesFrom();
+            if (references.length > 0 && (references[0].getReferenceType().isData() ||
+                    references[0].getReferenceType().isIndirect())) {
+                target = references[0].getToAddress();
+                f = functions.getFunctionAt(target);
+            }
+        }
+        if (indirectReturnId(f == null ? null : f.getCallingConvention()) != probe.model()) {
+            throw new Snapshot.Unsupported("unresolved runtime call convention");
+        }
+        return target;
     }
 
     boolean isScratch(Varnode node) {

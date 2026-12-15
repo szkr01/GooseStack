@@ -24,24 +24,28 @@ fn fork(pending: Flow[>..<]&, saved: Change[>..<]&, mem: Memory&, source: i32, p
 
 struct CallResult { inline_entry: i32 = -1, return_id: i32 = 0 }
 
-fn computed_fixup(mem: Memory&, words: const i32[:], op: Op) -> i32 {
-    if op.dispatch < 0 { return -1; }
+struct CallTarget { kind: i32 = -1, address: u64 }
+
+fn computed_target(mem: Memory&, words: const i32[:], op: Op) -> CallTarget {
     let callee = read(mem, op.a);
-    let external = callee.kind == CALLEE;
-    if !external && !numeric(callee) { return -1; }
-    var address = callee.bits;
-    if external {
+    if callee.kind == CALLEE {
         let at = callee.bits as i64;
         var id = Reader { words, at + 4 + words[at + 3] };
-        address = id.wide();
+        return CallTarget { 1, id.wide() };
     }
+    if numeric(callee) { return CallTarget { 0, callee.bits }; }
+    return CallTarget { .. };
+}
+
+fn computed_fixup(words: const i32[:], op: Op, callee: CallTarget) -> i32 {
+    if op.dispatch < 0 || callee.kind < 0 { return -1; }
     var entries = Reader { words, op.dispatch };
     let count = entries.word();
     for i in count {
-        let ext = entries.word() != 0;
+        let kind = entries.word();
         let target = entries.wide();
         let start = entries.word();
-        if external == ext && address == target { return start; }
+        if callee.kind == kind && callee.address == target { return start; }
     }
     return -1;
 }
@@ -95,7 +99,67 @@ fn call(mem: Memory&, sp: i32, words: const i32[:], op: Op) -> CallResult {
 }
 
 struct MemoryProbe { address: u64, space: i32, size: i32 }
-struct WalkBudget { probes: MemoryProbe[>..]&, inline_limit: bool = false, probe_limit: bool = false }
+struct DynamicRequest { pc: i32, ordinal: i32, kind: i32, model: i32, values: u64[] }
+struct WalkBudget {
+    probes: MemoryProbe[>..]&, requests: DynamicRequest[>..]&,
+    inline_limit: bool = false, probe_limit: bool = false
+}
+
+fn matching_values(a: const u64[:], b: const u64[:]) -> bool {
+    if a.len != b.len { return false; }
+    for i in a.len { if a[i] != b[i] { return false; } }
+    return true;
+}
+
+// -2 means this operation does not need dynamic resolution. -1 means the
+// target has no emitted body, or the function must be retried with a new body.
+fn dynamic_body(mem: Memory&, words: const i32[:], op: Op, pc: i32,
+        callee: CallTarget, model: i32, budget: WalkBudget&) -> i32 {
+    if op.dynamic < 0 { return -2; }
+    var data = Reader { words, op.dynamic };
+    let ordinal = data.word();
+    let models = data.word();
+    var needs_target = false;
+    for i in models {
+        if data.word() == model { needs_target = true; }
+    }
+    var values: u64[>..] = [];
+    var kind = callee.kind;
+    let args = data.word();
+    if op.code == 8 {
+        if !needs_target || kind < 0 { return -2; }
+        values.push(callee.address);
+    } else {
+        kind = 2;
+        for i in args {
+            let arg = data.input();
+            let v = read(mem, arg);
+            if !numeric(v) { return -2; }
+            values.push(if arg.id < 0 { arg.immediate } else { v.bits });
+        }
+    }
+    let choices = data.word();
+    for i in choices {
+        let choice_kind = data.word();
+        let choice_model = data.word();
+        let start = data.word();
+        let count = data.word();
+        var same = choice_kind == kind && choice_model == model && count == values.len;
+        for k in count {
+            let v = data.wide();
+            if same && v != values[k] { same = false; }
+        }
+        if same { return start; }
+    }
+    for prior in budget.requests {
+        if prior.pc == pc && prior.ordinal == ordinal && prior.kind == kind && prior.model == model &&
+            matching_values(prior.values, values) { return -1; }
+    }
+    if budget.requests.len < 512 {
+        budget.requests.push(DynamicRequest { pc, ordinal, kind, model, copy(values) });
+    }
+    return -1;
+}
 
 fn access(mem: Memory&, frame: Frame&, words: const i32[:], code: Instruction[:], pc: i32,
         op: Op, budget: WalkBudget&) {
@@ -297,14 +361,20 @@ fn walk(words: const i32[:], code: Instruction[:], ops: Op[:], entry: i32, sp: i
                     }
                 } else if op.code == 7 || op.code == 8 {
                     if op.code == 7 || numeric(read(mem, op.a)) { committed(mem); }
-                    let replacement = computed_fixup(mem, words, op);
+                    let callee = if op.dispatch >= 0 || op.dynamic >= 0 {
+                        computed_target(mem, words, op)
+                    } else { CallTarget { .. } };
+                    let replacement = computed_fixup(words, op, callee);
                     if replacement >= 0 {
                         at = ins.first + replacement;
                         continue;
                     }
                     let effect = call(mem, sp, words, op);
                     let target = effect.inline_entry;
-                    let upon_return = computed_return(words, op.return_dispatch, effect.return_id);
+                    let runtime_body = dynamic_body(mem, words, op, pc, callee, effect.return_id, budget);
+                    let upon_return = if runtime_body == -2 {
+                        computed_return(words, op.return_dispatch, effect.return_id)
+                    } else { runtime_body };
                     if upon_return >= 0 { at = ins.first + upon_return; }
                     else if effect.return_id == 0 && op.dest >= 0 { at = ins.first + op.dest; }
                     if target >= 0 {
@@ -322,6 +392,10 @@ fn walk(words: const i32[:], code: Instruction[:], ops: Op[:], entry: i32, sp: i
                         next = -1;
                         break;
                     }
+                } else if op.code == 9 && op.dynamic >= 0 {
+                    let body = dynamic_body(mem, words, op, pc, CallTarget { .. }, 0, budget);
+                    if body >= 0 { at = ins.first + body; }
+                    else { write(mem, op.dest, Value { .. }); }
                 } else if op.guard_count != 0 {
                     var arguments = Reader { words, op.data };
                     var ready = true;
@@ -452,12 +526,23 @@ fn analyze(words: const i32[:], result: i32[>..]&) {
     var payload: i32[>..] = [];
     payload.append(words);
     var probes: MemoryProbe[>..] = [];
-    var budget = WalkBudget { probes, .. };
+    var requests: DynamicRequest[>..] = [];
+    var budget = WalkBudget { probes, requests, .. };
     let complete = walk(payload, code, ops, entry, sp, mem, frame, depths, budget);
     if probes.len > 0 {
         result.append([2, probes.len as i32, 0, 0]);
         for probe in probes {
             result.append([probe.space, probe.address as! i32, (probe.address >> 32) as! i32, probe.size]);
+        }
+        return;
+    }
+    if requests.len > 0 {
+        result.append([4, requests.len as i32, 0, 0]);
+        for request in requests {
+            result.append([request.pc, request.ordinal, request.kind, request.model, request.values.len as i32]);
+            for value in request.values {
+                result.append([value as! i32, (value >> 32) as! i32]);
+            }
         }
         return;
     }

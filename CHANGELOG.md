@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Resolve target-address-dependent return injections using the indirect destinations reached by the native trace.
+
 ## [0.1.0-beta.3] - 2026-12-15
 
 ### Added

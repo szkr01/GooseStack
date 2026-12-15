@@ -373,6 +373,7 @@ public final class CompareStack {
 
     private static void injectionComparison(Program p, int workers) throws Exception {
         var space = p.getAddressFactory().getDefaultAddressSpace();
+        Function importedFunction;
         int setup = p.startTransaction("program compiler injection");
         try {
             var extension = new SpecExtension(p);
@@ -418,19 +419,22 @@ public final class CompareStack {
                 """, MONITOR);
             for (int shift : new int[]{8, 16}) {
                 String name = "goose_test_return" + shift;
+                String body = shift == 8 ? "RSP = RSP + 8;"
+                    : "R10 = inst_dest; RSP = RSP + (R10 >> 8) - 2;";
                 extension.addReplaceCompilerSpecExtension("""
                     <prototype name="%s" extrapop="8" stackshift="8">
                       <input/><output/>
-                      <pcode inject="uponreturn"><body>RSP = RSP + %d;</body></pcode>
+                      <pcode inject="uponreturn"><body>%s</body></pcode>
                     </prototype>
-                    """.formatted(name, shift), MONITOR);
+                    """.formatted(name, body), MONITOR);
                 p.getFunctionManager().getFunctionAt(space.getAddress(0x1000 + shift * 0x20))
                     .setCallingConvention(name);
             }
             p.getFunctionManager().getFunctionAt(space.getAddress(0x1700)).setCallFixup("goose_test_branches");
             var imported = p.getExternalManager().addExtFunction("example.dll", "sampleFixup", null,
                 SourceType.IMPORTED);
-            imported.getFunction().setCallFixup("goose_test_branches");
+            importedFunction = imported.getFunction();
+            importedFunction.setCallFixup("goose_test_branches");
             p.getReferenceManager().addExternalReference(space.getAddress(0x4010), 0, imported,
                 SourceType.IMPORTED, RefType.DATA);
         }
@@ -439,44 +443,60 @@ public final class CompareStack {
         }
         depths(p, workers);
         for (long entry : List.of(0x1600L, 0x3200L, 0x3500L, 0x3600L, 0x3900L, 0x3a00L, 0x3e00L, 0x3f00L)) {
-            var selection = new AddressSet(space.getAddress(entry));
-            for (int flags = 0; flags < 4; flags++) {
-                List<String> expected = null;
-                for (Analyzer analyzer : List.of(new StackVariableAnalyzer(), new GooseStackAnalyzer())) {
-                    int tx = p.startTransaction("compiler injection comparison");
-                    try {
-                        run(p, analyzer, workers, flags, selection);
-                        List<String> actual = snapshot(p);
-                        if (expected == null) {
-                            expected = actual;
-                            String expectedRef = switch ((int) entry) {
-                                case 0x1600 -> "R 00001600 00001609 0 -16 ";
-                                case 0x3200 -> "R 00003200 00003206 1 -8 ";
-                                case 0x3500 -> "R 00003500 0000350b 1 -8 ";
-                                case 0x3600 -> "R 00003600 00003606 1 -16 ";
-                                case 0x3900 -> "R 00003900 0000390b 0 -16 ";
-                                case 0x3a00 -> "R 00003a00 00003a0a 0 -16 ";
-                                case 0x3e00 -> "R 00003e00 00003e0b 1 -16 ";
-                                default -> "R 00003f00 00003f10 1 -8 ";
-                            };
-                            require(actual.stream().anyMatch(s -> s.startsWith(expectedRef)),
-                                "Stock did not apply the expected compiler injection: " + expectedRef
-                                    + " refs=" + actual.stream().filter(s -> s.startsWith("R ")).toList());
-                        }
-                        else {
-                            check(expected, actual);
-                            var stats = ((GooseStackAnalyzer) analyzer).statistics();
-                            require(stats.nativeFunctions() == 1 && stats.fallback().isEmpty(),
-                                "compiler injection delegated or skipped: " + stats);
-                        }
+            String reference = switch ((int) entry) {
+                case 0x1600 -> "R 00001600 00001609 0 -16 ";
+                case 0x3200 -> "R 00003200 00003206 1 -8 ";
+                case 0x3500 -> "R 00003500 0000350b 1 -8 ";
+                case 0x3600 -> "R 00003600 00003606 1 -16 ";
+                case 0x3900 -> "R 00003900 0000390b 0 -16 ";
+                case 0x3a00 -> "R 00003a00 00003a0a 0 -16 ";
+                case 0x3e00 -> "R 00003e00 00003e0b 1 -16 ";
+                default -> "R 00003f00 00003f10 1 -8 ";
+            };
+            injectedReference(p, workers, space.getAddress(entry), reference);
+        }
+        int external = p.startTransaction("external runtime mechanism");
+        try {
+            importedFunction.setCallFixup(null);
+            importedFunction.setCallingConvention("goose_test_return16");
+        }
+        finally {
+            p.endTransaction(external, true);
+        }
+        long offset = -18 + (importedFunction.getEntryPoint().getOffset() >>> 8);
+        depths(p, workers);
+        injectedReference(p, workers, space.getAddress(0x3a00), "R 00003a00 00003a0a 0 " + offset + " ");
+        System.out.println("PASS branched call fixup, compiler userop and runtime-target return injection");
+    }
+
+    private static void injectedReference(Program p, int workers, Address entry, String reference)
+            throws Exception {
+        var selection = new AddressSet(entry);
+        for (int flags = 0; flags < 4; flags++) {
+            List<String> expected = null;
+            for (Analyzer analyzer : List.of(new StackVariableAnalyzer(), new GooseStackAnalyzer())) {
+                int tx = p.startTransaction("compiler injection comparison");
+                try {
+                    run(p, analyzer, workers, flags, selection);
+                    List<String> actual = snapshot(p);
+                    if (expected == null) {
+                        expected = actual;
+                        require(actual.stream().anyMatch(s -> s.startsWith(reference)),
+                            "Stock did not apply the expected compiler injection: " + reference
+                                + " refs=" + actual.stream().filter(s -> s.startsWith("R ")).toList());
                     }
-                    finally {
-                        p.endTransaction(tx, false);
+                    else {
+                        check(expected, actual);
+                        var stats = ((GooseStackAnalyzer) analyzer).statistics();
+                        require(stats.nativeFunctions() == 1 && stats.fallback().isEmpty(),
+                            "compiler injection delegated or skipped: " + stats);
                     }
+                }
+                finally {
+                    p.endTransaction(tx, false);
                 }
             }
         }
-        System.out.println("PASS branched call fixup, compiler userop and per-convention return injection");
     }
 
     private static void overlayComparison(int workers) throws Exception {
@@ -644,6 +664,8 @@ public final class CompareStack {
                         0x6000, 0, 3),                   // unsupported RAM query width
                     reply(0, 2, 1, 0, 0, p.getAddressFactory().getDefaultAddressSpace().getSpaceID(),
                         0, 0, 1),                        // invalid RAM query address
+                    reply(0, 4, 1, 0, 0, 0, 999999, 0, 1, 1, 0x1100, 0), // invalid P-code index
+                    reply(0, 4, 1, 0, 0, 0, 0, 0, 1, 1, 0x1100, 0),      // not an indirect call
                     reply(0, 0, 0, 0, 0, 0))) {          // trailing data
                 try {
                     WriteBack.decode(data, List.of(job));

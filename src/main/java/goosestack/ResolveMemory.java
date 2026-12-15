@@ -7,7 +7,7 @@ import ghidra.program.model.listing.VariableFilter;
 import ghidra.util.exception.CancelledException;
 import ghidra.util.task.TaskMonitor;
 
-/** Fill calculated RAM reads from Ghidra, without copying its address space to the engine. */
+/** Refine only the calculated RAM reads and compiler payloads encountered by the native trace. */
 final class ResolveMemory {
     private static final int MAX_PASSES = 16;
     private static final int MAX_REQUESTS_PER_JOB = 4096;
@@ -17,10 +17,11 @@ final class ResolveMemory {
             throws IOException, CancelledException {
         var results = WriteBack.decode(session.run(first, monitor), jobs);
         Map<Integer, Set<WriteBack.Probe>> supplied = new HashMap<>();
+        Map<Integer, Set<WriteBack.DynamicProbe>> resolved = new HashMap<>();
         for (int pass = 0; pass < MAX_PASSES; pass++) {
             List<Integer> ordered = new ArrayList<>();
             for (int i = 0; i < results.length; i++) {
-                if (results[i].status() == 2 && !results[i].probes().isEmpty()) {
+                if (!results[i].probes().isEmpty() || !results[i].dynamic().isEmpty()) {
                     ordered.add(i);
                 }
             }
@@ -34,9 +35,12 @@ final class ResolveMemory {
             boolean advanced = false;
             for (int id : ordered) {
                 Set<WriteBack.Probe> probes = supplied.computeIfAbsent(id, k -> new LinkedHashSet<>());
-                int old = probes.size();
+                Set<WriteBack.DynamicProbe> dynamic = resolved.computeIfAbsent(id, k -> new LinkedHashSet<>());
+                int old = probes.size() + dynamic.size();
                 probes.addAll(results[id].probes());
-                if (probes.size() == old || probes.size() > MAX_REQUESTS_PER_JOB) {
+                dynamic.addAll(results[id].dynamic());
+                int total = probes.size() + dynamic.size();
+                if (total == old || total > MAX_REQUESTS_PER_JOB) {
                     continue;
                 }
                 if (!indices.isEmpty() && retry.size() >= Packet.MAX_BYTES / 8) {
@@ -50,7 +54,7 @@ final class ResolveMemory {
                     retry.put(0);
                     var function = jobs.get(id).function();
                     var stack = function.getVariables(VariableFilter.STACK_VARIABLE_FILTER);
-                    revised.add(snapshot.write(retry, function, stack, monitor, probes));
+                    revised.add(snapshot.write(retry, function, stack, monitor, probes, dynamic));
                     retry.set(pos, retry.size() - pos - 1);
                     indices.add(id);
                     advanced = true;

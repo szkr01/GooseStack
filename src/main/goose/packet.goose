@@ -6,7 +6,7 @@ struct Reader { words: const i32[:], at: i64 }
 struct Op {
     code: i32, dest: i32, a: Input, b: Input, data: i64,
     raw_fall: i32 = -1, raw_taken: i32 = -1, guard_count: i32 = 0, dispatch: i64 = -1,
-    return_dispatch: i64 = -1, commit: bool = false
+    return_dispatch: i64 = -1, dynamic: i64 = -1, commit: bool = false
 }
 struct Instruction {
     first: i64, end: i64, next: i32, flags: i32, lea: i32,
@@ -68,7 +68,22 @@ fn instructions(r: Reader&, n: i32, flags: i32, code: Instruction[>..]&, ops: Op
         for j in count {
             let tag = r.word();
             let kind = tag & 127;
-            var op = Op { code: kind, data: r.at, commit: (tag & 4096) != 0, .. };
+            var op = Op { code: kind, commit: (tag & 4096) != 0, .. };
+            if (tag & 16384) != 0 {
+                op.dynamic = r.at;
+                r.word(); // Original P-code index, invariant across retries.
+                let models = r.word();
+                r.at += models;
+                let args = r.word();
+                for k in args { r.input(); }
+                let choices = r.word();
+                for k in choices {
+                    r.at += 3;
+                    let values = r.word();
+                    r.at += values * 2;
+                }
+            }
+            op.data = r.at;
             match kind {
                 2..4 => {
                     op.data = r.word();

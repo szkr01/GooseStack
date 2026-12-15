@@ -253,7 +253,8 @@ final class Snapshot {
         return !inlineFunctions.isEmpty();
     }
 
-    private List<Function> collectBodies(Function root, TaskMonitor monitor) throws CancelledException {
+    private List<Function> collectBodies(Function root, TaskMonitor monitor,
+            Map<Address, List<WriteBack.DynamicProbe>> payloadInputs) throws CancelledException {
         List<Function> bodies = new ArrayList<>();
         bodies.add(root);
         if (!hasInlineFunctions()) {
@@ -267,7 +268,8 @@ final class Snapshot {
                 if ((checked++ & 255) == 0) {
                     monitor.checkCancelled();
                 }
-                for (PcodeOp op : injection.expand(ins, ins.getPcode(true)).ops()) {
+                for (PcodeOp op : injection.expand(ins, ins.getPcode(true),
+                        payloadInputs.getOrDefault(ins.getMinAddress(), List.of())).ops()) {
                     if (op.getOpcode() == PcodeOp.CALLIND) {
                         // A computed address can resolve without a listing reference.
                         for (Function callee : inlineFunctions) {
@@ -290,11 +292,16 @@ final class Snapshot {
 
     Job write(Packet out, Function f, Variable[] stack, TaskMonitor monitor)
             throws CancelledException {
-        return write(out, f, stack, monitor, List.of());
+        return write(out, f, stack, monitor, List.of(), List.of());
     }
 
     Job write(Packet out, Function f, Variable[] stack, TaskMonitor monitor,
-            Collection<WriteBack.Probe> probes) throws CancelledException {
+            Collection<WriteBack.Probe> probes,
+            Collection<WriteBack.DynamicProbe> dynamic) throws CancelledException {
+        Map<Address, List<WriteBack.DynamicProbe>> payloadInputs = new HashMap<>();
+        for (var probe : dynamic) {
+            payloadInputs.computeIfAbsent(probe.address(), k -> new ArrayList<>()).add(probe);
+        }
         pages.clear();
         declaredSpaces.clear();
         initialView = f.getEntryPoint().getAddressSpace();
@@ -311,7 +318,7 @@ final class Snapshot {
         }
         List<Instruction> code = new ArrayList<>();
         Map<Address, Integer> indices = new HashMap<>();
-        List<Function> bodies = collectBodies(f, monitor);
+        List<Function> bodies = collectBodies(f, monitor, payloadInputs);
         List<Integer> starts = new ArrayList<>(bodies.size());
         boolean inlineScope = f.isInline() || bodies.size() != 1;
         boolean checkRuns = false, hasDelay = false;
@@ -407,7 +414,7 @@ final class Snapshot {
                     out.put(ins.toString().hashCode());
                 }
             }
-            instruction(out, ins, indices, hasDelay);
+            instruction(out, ins, indices, hasDelay, payloadInputs.getOrDefault(ins.getMinAddress(), List.of()));
         }
         for (var probe : probes) {
             var space = program.getAddressFactory().getAddressSpace(probe.space());
@@ -538,7 +545,8 @@ final class Snapshot {
         return offset >= -65536 && offset <= 2048;
     }
 
-    private void instruction(Packet out, Instruction ins, Map<Address, Integer> indices, boolean hasDelay) {
+    private void instruction(Packet out, Instruction ins, Map<Address, Integer> indices, boolean hasDelay,
+            List<WriteBack.DynamicProbe> payloadInputs) {
         FlowType flow = ins.getFlowType();
         Address fall = ins.getFallThrough();
         out.put(fall == null ? -1 : indices.getOrDefault(fall, -1));
@@ -551,7 +559,7 @@ final class Snapshot {
         boolean lea = mnemonic.equals("LEA");
         out.put(lea ? register(ins.getRegister(0)) : 0);
         PcodeOp[] original = ins.getPcode(true);
-        Injection.InstructionCode expanded = injection.expand(ins, original);
+        Injection.InstructionCode expanded = injection.expand(ins, original, payloadInputs);
         PcodeOp[] ops = expanded.ops();
         inGuardedInstruction = !expanded.guards().isEmpty();
         boolean memory = lea;
@@ -625,9 +633,32 @@ final class Snapshot {
             var guard = expanded.guards().get(op);
             var computed = expanded.computed().get(op);
             var returnSites = expanded.returnSites().get(op);
+            var dynamic = expanded.dynamic().get(op);
             out.put(type | (injected ? 128 : 0) | (resume != null ? 256 : 0) |
                 (returnEnd != null ? 512 : 0) | (guard != null ? 1024 : 0) | (computed != null ? 2048 : 0) |
-                (expanded.commits().contains(op) ? 4096 : 0) | (returnSites != null ? 8192 : 0));
+                (expanded.commits().contains(op) ? 4096 : 0) | (returnSites != null ? 8192 : 0) |
+                (dynamic != null ? 16384 : 0));
+            if (dynamic != null) {
+                out.put(dynamic.ordinal());
+                out.put(dynamic.models().size());
+                for (int model : dynamic.models()) {
+                    out.put(model);
+                }
+                out.put(dynamic.arguments().size());
+                for (Varnode argument : dynamic.arguments()) {
+                    input(out, argument);
+                }
+                out.put(dynamic.choices().size());
+                for (var choice : dynamic.choices()) {
+                    out.put(choice.kind());
+                    out.put(choice.model());
+                    out.put(choice.start());
+                    out.put(choice.values().size());
+                    for (long value : choice.values()) {
+                        out.wide(value);
+                    }
+                }
+            }
             if (guard != null) {
                 out.put(storage(op.getOutput()));
                 out.put(guard.end());
